@@ -106,6 +106,7 @@ android/, windows/           # Platform runners (app title/branding: ModSync)
 | [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.0.0+1`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
 | [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL with `LaunchMode.externalApplication`. |
+| [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
 | `flutter_launcher_icons` (dev) | `^0.14.4` | Build-time only: generates Android mipmaps/adaptive icons + Windows `.ico`. |
 
 No storage permission plugin is needed: SAF grants replace storage permissions
@@ -355,8 +356,23 @@ The client credentials live in `lib/config.dart`: the project URL
 
 ## Build and run
 
-Prerequisites: Flutter 3.41+ (Dart 3.11+), Android SDK with API 36 for Android,
-and — for Windows — Visual Studio 2022 with **Desktop development with C++**.
+Prerequisites: Flutter 3.50+ (Dart 3.14+), Android SDK with API 36 and JDK 17
+for Android, and — for Windows — Visual Studio 2022 with **Desktop development
+with C++**.
+
+Android toolchain (kept in sync with Flutter's app template):
+
+| Tool | Version | Where |
+| --- | --- | --- |
+| Gradle | 9.5.0 (`-all` distribution) | `android/gradle/wrapper/gradle-wrapper.properties` |
+| Android Gradle Plugin | 9.3.1 | `android/settings.gradle.kts` |
+| Kotlin (KGP) | 2.4.20 | `android/settings.gradle.kts` |
+| Java / `jvmTarget` | 17 | `android/app/build.gradle.kts` |
+
+`android/gradle.properties` keeps `android.newDsl=false` and
+`android.builtInKotlin=false` (the same flags Flutter 3.50 writes into new
+projects) so Flutter's Gradle plugin applies KGP and the plugins still on the
+classic AGP DSL keep configuring cleanly.
 
 ```powershell
 # Install / refresh dependencies
@@ -402,10 +418,14 @@ Notes:
   and `workflow_dispatch`. The `android` job on `ubuntu-latest` builds the two
   split APKs; the `windows` job on `windows-latest` builds `Release\` and zips
   the entire folder to `modsync-windows-x64.zip`; both upload artifacts via
-  `actions/upload-artifact@v4`; the `release` job (tag pushes only) publishes
-  all three files to the GitHub Release with `softprops/action-gh-release@v2`
-  (`permissions: contents: write`). These asset names match the seeded
-  `app_config` URLs.
+  `actions/upload-artifact@v7`; the `release` job (tag pushes only) downloads
+  them with `actions/download-artifact@v8` and publishes all three files to the
+  GitHub Release with `softprops/action-gh-release@v3`
+  (`permissions: contents: write`). Actions use the Node 24 generations
+  (`actions/checkout@v7`, `actions/setup-java@v6`). These asset names match the
+  seeded `app_config` URLs. The Android command is a plain
+  `flutter build apk --release --split-per-abi` — Flutter 3.50 enforces its own
+  minimum Gradle/AGP/Kotlin versions, so no validation-bypass flag is passed.
 
 ## Tests
 

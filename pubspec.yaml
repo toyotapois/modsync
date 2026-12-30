@@ -11,6 +11,11 @@ dependencies:
   flutter:
     sdk: flutter
 
+  # Material 3 widgets/theme. Flutter 3.47+ moved Material out of the SDK
+  # library (`package:flutter/material.dart` is deprecated); the official
+  # replacement package is what `flutter create` now adds by default.
+  material_ui: ^1.1.0
+
   # Android SAF (Storage Access Framework): persistent tree-URI picker and
   # list / copy / rename / delete / write operations. Android-only plugin.
   saf: ^2.1.2

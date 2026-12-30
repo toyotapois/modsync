@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Brand seed colour used for both light and dark Material 3 schemes.
 const Color modSyncSeedColor = Color(0xFF2E6B57);
