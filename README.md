@@ -1,11 +1,22 @@
-# ModSync — Phase 4 (v1.1.0)
+# ModSync — Phase 5 (v1.2.0)
 
 A lightweight, cross-platform Flutter app (**Android + Windows, one codebase**)
 for sharing Minecraft mod `.jar` files with friends through Supabase. The UI is
 entirely in English, flat Material 3, with no blurs, custom animations or
 third-party state-management packages.
 
-Phase 4 (v1.1.0+2) adds **release keystore signing** (env vars / `key.properties`
+Phase 5 (v1.2.0+3) adds **LAN Session Sharing**: a compact **LAN Session** card
+inside Group Detail where a Windows host can open a Minecraft LAN world and
+start a built-in **`bore` TCP tunnel** (`bore local <port> --to bore.pub`) with
+one click, while everyone else in the group (Windows **and** Android) sees the
+live `bore.pub:<port>` address instantly through **Supabase Realtime**, with a
+prominent **Copy IP** button. Manual `playit.gg` / `e4mc` / ZeroTier addresses
+can be shared on every platform (and are the only mode on Android; Android
+never spawns a process). The feature is backed by the new
+`public.lan_sessions` table with member/host/owner RLS policies and an
+idempotent Realtime publication block.
+
+Phase 4 delivered **release keystore signing** (env vars / `key.properties`
 / CI secrets with debug fallback), **database hardening** (`users_profile` auth
 trigger, unique uppercase `invite_code` with nullable-safe backfill, secure
 `join_group_by_code` RPC), **upload + overwrite conflict handling** (50 MB limit
@@ -41,6 +52,7 @@ Actions workflow that builds all three release artifacts.
 | **Delete Group** | Only the owner (`created_by == current user`) sees **Delete Group**. A confirmation explains that the group and its memberships are permanently deleted, and that shared mod history stays in the database but is no longer linked to any group (`on delete set null`). On confirm the group is deleted (memberships cascade), Realtime is detached first, the app pops back to Groups, refreshes and shows `Deleted group "<name>".`. |
 | **Send Mod** | `.jar` only, non-empty, max **50 MB per file** (checked when picking and again before upload; oversized files show a friendly snackbar + inline message and are never uploaded). Pick **multiple `.jar` files** at once (Android `pickFiles`, desktop multi-select, multi-file drag-and-drop) **or use a whole local Profile** (adds every enabled `.jar`, skips `.jar.disabled`, prefills loader + MC version). Files upload **sequentially** with `Uploading 2/5...` progress and disabled controls; failed files stay selected for retry and successful ones are removed. Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives each mod; never the sender) or a single **username**. Each file uploads to `mods/<transfer_id>/<file_name>` with its own `mod_transfers` + `pending` `mod_recipients` rows (the same rows as a single send). Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
 | **History** | AppBar history button opens **Transfer History**: recent sent and received transfers with **Accepted** / **Rejected** / **Pending** badges, sender/recipient (`Sent to @carol · Group` / `Received from @bob`), file name, size, date, loader and MC version. **Clear Old History** (with confirmation) removes only completed records older than 7 days for the current user: own answered `mod_recipients` rows (RLS-protected) and old sent transfers with no pending recipients (Storage object removed first). Pending transfers and anything newer stay. |
+| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a clean dialog. **Windows:** Minecraft LAN port (1..65535) + optional note (max 80 chars) + **Start bore Tunnel** (`bore local <port> --to bore.pub`), plus a collapsible **Or share address manually** section (`playit.gg` / `e4mc` / ZeroTier). **Android:** manual `host:port` address + optional note only — never spawns a process. While starting, the card shows a subtle spinner + `Starting bore tunnel...` and buttons are disabled. **Active session:** live `host:port` in selectable monospace text, `Hosted by @username`, optional note, prominent **Copy IP** (clipboard + snackbar), and **Stop Hosting** for the session host or group owner. Realtime insert/update/delete events update or remove the card instantly for every group member. On Windows, `bore.exe` is looked up next to `modsync.exe` first, then on `PATH`; a missing binary fails cleanly with instructions, and a 15 s timeout kills a hung process and shows any stderr excerpt. Stopping, leaving the screen, deleting the group or app exit kills the local `bore.exe`. |
 
 > **Backend:** apply `supabase/schema.sql` in the Supabase SQL Editor. It is
 > **non-destructive and idempotent**: the drop-table block at the top stays
@@ -57,10 +69,12 @@ lib/
   models/
     mod_profile.dart         # ModProfile, loaders, versions, JSON encode/decode, matches()
     cloud_models.dart        # InboxItem, GroupInfo, GroupMember, GroupTransfer, statuses, TransferHistoryEntry
+    lan_session.dart         # LanSession (lan_sessions row) fromJson/toJson/copyWith
   services/
     folder_service.dart      # Phase 1 engine (unchanged): SAF vs dart:io incl. toggleEnabled()
     profile_store.dart       # Local profiles (ChangeNotifier + shared_preferences)
-    cloud_service.dart       # Auth / tables / Storage / Realtime / history / regenerateInviteCode / app_config
+    cloud_service.dart       # Auth / tables / Storage / Realtime / history / LAN sessions / app_config
+    lan_tunnel_service.dart  # Windows-only bore.exe lookup, Process.start, 15 s timeout, kill/stop
     inbox_controller.dart    # Shared Inbox list + pending badge count (+ Realtime debounce refresh)
     inbox_actions.dart       # Shared Accept/Reject install, conflict dialog, create-profile, picker, cleanup
     live_popup_queue.dart    # Dedupe (seen recipient row ids) + serial non-stacking popup queue
@@ -70,6 +84,7 @@ lib/
     app_update.dart          # Pure semver compare, URL validation, ABI selection, update resolution
     history.dart             # Pure 7-day retention helpers (cutoff, sort, old completed entries)
     ids.dart                 # UUID v4, invite code generation/normalization/validation
+    lan_address.dart         # parseBoreAddress (ANSI-safe), validateLanPort, validateManualLanAddress
   screens/
     auth_screen.dart         # Sign In / Sign Up (invite code only on Sign Up)
     home_shell.dart          # Header (history, updates, sign out), nav, update banner, popup host
@@ -77,7 +92,7 @@ lib/
     profile_detail_screen.dart  # One profile: edit/delete + mod files panel
     inbox_screen.dart        # Pending mods, Accept / Reject (uses InboxActions)
     groups_screen.dart       # Groups list, create, Join by Code, live refresh
-    group_detail_screen.dart # Invite code Copy/Regenerate, members, sent mods, Delete Group
+    group_detail_screen.dart # LAN Session card + Host LAN dialog, invite code, members, mods, Delete Group
     history_screen.dart      # Transfer history + Clear Old History
     send_mod_screen.dart     # Desktop Send Mod page (drag & drop, batch, profile)
   widgets/
@@ -100,8 +115,9 @@ supabase/
 test/
   folder_service_test.dart   # Phase 1 helpers + Windows file-system backend (17 tests)
   models_and_utils_test.dart # IDs/invite validation, auth identity, formatting, profiles, history helpers, errors
-  app_test.dart              # Phase 2-4 widget flows against an in-memory fake cloud
+  app_test.dart              # Phase 2-5 widget flows against an in-memory fake cloud
   app_update_test.dart       # Semver, ABI URL selection, resolveAppUpdate, popup queue
+  lan_session_test.dart      # parseBoreAddress, port/address validators, LanSession model, LanTunnelService
   release_signing_test.dart  # Gradle signing/env fallback, .gitignore, CI JDK 21 + secrets, SQL hardening
 .github/
   workflows/release.yml      # Builds + publishes the 3 release artifacts (JDK 21, optional keystore secrets)
@@ -118,7 +134,7 @@ android/, windows/           # Platform runners (app title/branding: ModSync)
 | [`file_selector`](https://pub.dev/packages/file_selector) | `^1.1.0` | Native Windows directory picker and `.jar` file picker. |
 | [`shared_preferences`](https://pub.dev/packages/shared_preferences) | `^2.5.6` | Local profiles JSON list. |
 | [`path`](https://pub.dev/packages/path) | `^1.9.1` | Cross-platform path helpers. |
-| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.1.0+2`) for the update checker. |
+| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.2.0+3`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
 | [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL with `LaunchMode.externalApplication`. |
 | [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
@@ -127,6 +143,15 @@ android/, windows/           # Platform runners (app title/branding: ModSync)
 No storage permission plugin is needed: SAF grants replace storage permissions
 on Android and Windows paths need none. `assets/icon/*` is build-time only and
 is intentionally **not** listed under `flutter: assets:` (zero runtime bloat).
+
+LAN Session Sharing adds **no packages, native plugins, VPN drivers or admin
+requirements**: `LanTunnelService` only uses `dart:io` `Process.start()` on
+Windows to run the official [`bore`](https://github.com/ekzhang/bore) CLI.
+`bore.exe` is **not** bundled by the repository or CI workflow; see
+[LAN Session Sharing & `bore.exe`](#lan-session-sharing--boreexe) below for how
+to place it next to `modsync.exe` (or on `PATH`). Without it, Windows users get
+a friendly message and everyone can still share a manual `playit.gg` / `e4mc` /
+ZeroTier address.
 
 ## App icon (build-time pipeline)
 
@@ -171,7 +196,30 @@ The client credentials live in `lib/config.dart`: the project URL
    re-run: tables, RLS, helper functions, the private `mods` bucket (50 MB) and
    its policies are created/updated only when needed. The public user table is
    `public.users_profile` (never a separate `profiles` table).
-2. **Phase 4 additions included in the script** (idempotent, non-destructive):
+2. **Phase 5 additions included in the script** (idempotent, non-destructive):
+   - New `public.lan_sessions` table: `group_id uuid primary key references
+     public.groups(id) on delete cascade`, `host_id uuid not null references
+     auth.users(id) on delete cascade`, `address text not null`, `note text`,
+     `is_active boolean not null default true`, `updated_at timestamptz not null
+     default now()`. One live LAN session per group; deleting a group removes
+     its session automatically.
+   - Privileges + RLS: `select, insert, update, delete` granted to
+     `authenticated` only (revoked from `anon`). Policies:
+     - `lan_sessions_select_member`: select only when
+       `public.is_group_member(group_id)`.
+     - `lan_sessions_insert_host` / `lan_sessions_update_host`: insert/update
+       only when `host_id = auth.uid()` **and** the user is a group member.
+     - `lan_sessions_delete_host_or_owner`: delete when `host_id = auth.uid()`
+       or `public.is_group_owner(group_id)` (the group owner can stop a
+       member's session).
+   - Realtime: `alter table public.lan_sessions replica identity full;` and a
+     guarded `do $$` block that adds `public.lan_sessions` to the
+     `supabase_realtime` publication only if it is not already a member
+     (idempotent; duplicate-object errors are swallowed). The client
+     subscribes with a `group_id = <group>` filter and handles INSERT, UPDATE
+     (including `is_active = false`) and DELETE events.
+   - Seeds `latest_version = 1.2.0` for fresh databases only.
+3. **Phase 4 additions included in the script** (idempotent, non-destructive):
    - `on_auth_user_created` trigger (`public.handle_new_user()`) on
      `auth.users`: on every new auth user it inserts into
      `public.users_profile (id, username)` with
@@ -199,9 +247,10 @@ The client credentials live in `lib/config.dart`: the project URL
      `app_config.invite_code`** and **setting the Storage bucket file size
      limit** (the bucket upsert re-applies `file_size_limit = 52428800` = 50 MB
      on every run; Dashboard → Storage → mods → Settings also works).
-   - Seeds `latest_version = 1.1.0` and Phase 4 notes for fresh databases only
-     (`on conflict (key) do nothing` keeps existing values).
-3. **Phase 3 additions still included** (also safe to re-run):
+   - Seeds `latest_version = 1.1.0` and Phase 4 notes with `on conflict (key) do
+     nothing` (keeps existing values; the Phase 5 seed above sets `1.2.0` on a
+     fresh database).
+4. **Phase 3 additions still included** (also safe to re-run):
    - Seeds `app_config` keys (only if missing):
      `latest_version`, `update_notes`,
      `update_url_android_arm64`,
@@ -225,16 +274,16 @@ The client credentials live in `lib/config.dart`: the project URL
      schedules `modsync-cleanup-old-mods` at `15 3 * * *`; otherwise raises a
      notice and never fails. Enable cron in the dashboard (Database →
      Extensions → `pg_cron`) and re-run the script to activate it.
-4. **Verify Realtime is active** in the SQL Editor:
+5. **Verify Realtime is active** in the SQL Editor:
    ```sql
    select schemaname, tablename
    from pg_publication_tables
    where pubname = 'supabase_realtime'
    order by tablename;
-   -- expect: group_members, groups, mod_recipients, mod_transfers
+   -- expect: group_members, groups, lan_sessions, mod_recipients, mod_transfers
    ```
    Also check Database → Replication/Realtime shows these tables enabled.
-5. **Rotate the server sign-up invite code** (recommended; the seeded value is
+6. **Rotate the server sign-up invite code** (recommended; the seeded value is
    `MODSYNC`):
    ```sql
    update public.app_config set value = 'YOUR-NEW-SECRET-CODE' where key = 'invite_code';
@@ -243,30 +292,30 @@ The client credentials live in `lib/config.dart`: the project URL
    row. Rotate it again whenever it leaks or after a batch of sign-ups. Group
    invite codes are separate (`groups.invite_code`, rotated from the group
    detail screen by the owner via **Regenerate**).
-6. **Storage bucket file size limit:** the script sets the private `mods` bucket
+7. **Storage bucket file size limit:** the script sets the private `mods` bucket
    to `file_size_limit = 52428800` (50 MB) on every run. To change or re-apply
    it manually: Dashboard → Storage → mods → Settings, or
    `update storage.buckets set file_size_limit = 52428800 where id = 'mods';`.
    The app also rejects files over `AppConfig.maxModFileBytes` (50 MB) before
    uploading.
-7. **Publishing an update:** push a `v1.1.0` tag (the release workflow builds
+8. **Publishing an update:** push a `v1.2.0` tag (the release workflow builds
    the 3 artifacts and publishes them), then in SQL:
    ```sql
    insert into public.app_config (key, value) values
-     ('latest_version', '1.1.0'),
-     ('update_notes', 'What changed in this release.'),
+     ('latest_version', '1.2.0'),
+     ('update_notes', 'Phase 5: LAN Session Sharing with bore tunnel and manual fallback.'),
      ('update_url_android_arm64', 'https://github.com/<you>/<repo>/releases/latest/download/app-arm64-v8a-release.apk'),
      ('update_url_android_armv7', 'https://github.com/<you>/<repo>/releases/latest/download/app-armeabi-v7a-release.apk'),
      ('update_url_windows', 'https://github.com/<you>/<repo>/releases/latest/download/modsync-windows-x64.zip')
    on conflict (key) do update set value = excluded.value;
    ```
-   Users on older builds see `Update Available: v1.1.0` on next launch. Bump
+   Users on older builds see `Update Available: v1.2.0` on next launch. Bump
    `version:` in `pubspec.yaml` too.
-8. **Email provider:** synthetic addresses look like `name@modsync.local` and
+9. **Email provider:** synthetic addresses look like `name@modsync.local` and
    cannot receive mail, so **Confirm email** must be off. Keep Email enabled.
-9. **Probe user:** a throwaway auth user (`modsync_probe_a1@modsync.local`,
-   PIN `0000`) was created while checking the backend earlier. It owns no app
-   data and can be deleted under Authentication → Users.
+10. **Probe user:** a throwaway auth user (`modsync_probe_a1@modsync.local`,
+    PIN `0000`) was created while checking the backend earlier. It owns no app
+    data and can be deleted under Authentication → Users.
 
 ### Tables
 
@@ -278,6 +327,7 @@ The client credentials live in `lib/config.dart`: the project URL
 | `group_members` | `group_id` (`on delete cascade`), `user_id`, `created_at`, PK `(group_id, user_id)` |
 | `mod_transfers` | `id`, `sender_id`, `group_id` (nullable, `on delete set null`), `file_name`, `file_size`, `loader`, `mc_version`, `storage_path`, `storage_deleted` (default `false`), `created_at` |
 | `mod_recipients` | `id`, `transfer_id` (`on delete cascade`), `recipient_id`, `status` (`pending` / `accepted` / `rejected`), `responded_at`, `created_at`, unique `(transfer_id, recipient_id)` |
+| `lan_sessions` | `group_id` (PK, `on delete cascade` → `groups`), `host_id` (`on delete cascade` → `auth.users`), `address` (public `host:port`), `note` (optional, max 80 chars in app), `is_active` (default `true`), `updated_at` (default `now()`) — one live LAN session per group |
 
 ### Security model (`supabase/schema.sql`)
 
@@ -304,13 +354,18 @@ The client credentials live in `lib/config.dart`: the project URL
 - Only `groups.created_by` can update (including regenerating `invite_code`) or
   delete a group (RLS policies); the app hides Regenerate/Delete Group from
   everyone else.
+- `lan_sessions` is visible only to group members (`is_group_member`). Insert
+  and update require group membership **and** `host_id = auth.uid()`, so a
+  member can never publish or edit a session as someone else. Delete is allowed
+  for the session host or the group's owner (`is_group_owner`). `anon` has no
+  access.
 - Storage bucket `mods` is **private**; object keys are
   `<transfer_id>/<file_name>`. Upload requires a session; read/delete require
   being a participant of the owning transfer.
 - Realtime respects the same RLS policies. The Inbox listens to
   `mod_recipients` filtered by `recipient_id = current user`; Groups listens to
   `groups` + `group_members`; Group Detail listens to `mod_transfers` for that
-  group + `mod_recipients`. All channels are unsubscribed on screen dispose,
+  group + `mod_recipients` + `lan_sessions` filtered by `group_id`. All channels are unsubscribed on screen dispose,
   sign-out (`onAuthStateChange`) and `CloudService.dispose()`.
 - The client uses separate queries and joins in Dart (no embedded PostgREST
   selects).
@@ -478,7 +533,100 @@ The client credentials live in `lib/config.dart`: the project URL
   connection (Android may drop the socket in the background and catches up on
   resume). True closed-app push notifications require a future phase adding
   Firebase Cloud Messaging (or another push provider) plus a server-side send
-  trigger/Edge Function; they are intentionally out of scope for v1.1.0.
+  trigger/Edge Function; they are intentionally out of scope for v1.2.0.
+
+### LAN Session Sharing & `bore.exe`
+
+- **Card states (`group_detail_screen.dart`):** the LAN Session card is the
+  first card on Group Detail.
+  - *No active session:* **Host LAN** opens the Host LAN Session dialog.
+  - *Starting:* subtle spinner + `Starting bore tunnel...` (or
+    `Sharing LAN address...` for manual), buttons disabled to prevent
+    double-taps.
+  - *Active:* selectable monospace `host:port`, `Hosted by @username` (resolved
+    via `users_profile`, falling back to `unknown` when unavailable), optional
+    note, **Copy IP** (clipboard + `LAN address <addr> copied.` snackbar), and
+    **Stop Hosting** shown only to the session host or the group owner.
+  - *Checking:* initial fetch shows `Checking for LAN session...`; a fetch error
+    is shown inline without blocking manual sharing.
+- **Host dialog:** on **Windows** it shows the Minecraft LAN port (`e.g. 54321`,
+  validated 1..65535), an optional note (max 80 chars) and **Start bore
+  Tunnel**, plus a collapsible **Or share address manually** section
+  (`playit.gg / e4mc / ZeroTier`). On **Android** it only shows the manual
+  `host:port` address + optional note. Manual addresses are trimmed, reject
+  empty input, internal spaces/newlines and bad ports/hosts, and accept domain,
+  IPv4 and bracketed IPv6 `host:port` forms.
+- **`LanTunnelService` (`lib/services/lan_tunnel_service.dart`):**
+  - Windows only: Android / non-Windows never calls `Process.start()` and
+    returns a friendly "only available on Windows" message.
+  - Runs `bore local <port> --to bore.pub` using `dart:io` `Process.start()`
+    (no VPN driver, no admin rights, no native plugin).
+  - Binary lookup order on Windows: (1) `bore.exe` in the same directory as
+    `Platform.resolvedExecutable` (`modsync.exe`), (2) `bore.exe` / `bore` on
+    `PATH`. If missing it fails cleanly:
+    `bore.exe was not found. Place bore.exe next to modsync.exe (or on your PATH)...`
+    and reminds the user they can paste a manual `playit.gg` / `e4mc` /
+    ZeroTier address instead.
+  - Parses `bore.pub:<port>` from stdout **or** stderr with
+    `parseBoreAddress` (case-insensitive, ANSI color/OSC codes stripped, port
+    must be 1..65535).
+  - 15-second timeout: kills the hung child and reports any stderr excerpt;
+    early exits report the exit code + stderr excerpt.
+  - Cleanup: `stop()` calls `process.kill()` and resets state. Cleanup is wired
+    to **Stop Hosting**, navigating away (`dispose`), deleting the group,
+    `AppLifecycleState.detached`, and when Realtime reports that the session
+    disappeared. If the screen vanishes while a start is still in flight, the
+    process/row are cleaned up as soon as the start resolves.
+- **Cloud + Realtime (`cloud_service.dart`):** `fetchLanSession(groupId)`,
+  `startLanSession({groupId, address, note})` (validates input, upserts with
+  `onConflict: 'group_id'`, `host_id = auth.uid()`, sets `is_active = true` and
+  `updated_at = now()`), `stopLanSession(groupId)` (deletes the row; allowed
+  for host or group owner by RLS) and `subscribeToLanSession(groupId, onSession)`
+  (Supabase Realtime channel on `public.lan_sessions` filtered by
+  `group_id = <group>`; INSERT/UPDATE pass the parsed session or `null` when
+  `is_active = false`; DELETE passes `null`). Cards appear/disappear instantly
+  for all members without a manual refresh; pull-to-refresh/resume still
+  re-fetches the row.
+- **Manual fallback (all platforms):**
+  - **playit.gg:** create a TCP tunnel to your local Minecraft LAN port, copy
+    the public `host:port` it gives you, then Group Detail → **Host LAN** →
+    manually share that address (on Windows expand *Or share address
+    manually*; on Android it is the only mode).
+  - **e4mc:** open your singleplayer world with the e4mc mod; it prints a
+    public `host:port` in chat — paste it into the same manual field.
+  - **ZeroTier:** join the same ZeroTier network, then share
+    `<your-zeroTier-IP>:<lan-port>` (e.g. `10.147.20.5:54321`) manually.
+  - For all manual options, start Minecraft → **Open to LAN**, note the port in
+    chat, start your tunnel app, then share the public address here.
+
+### Where to place `bore.exe` (Windows packaging)
+
+```text
+Windows release folder (unzip modsync-windows-x64.zip):
+  modsync.exe
+  bore.exe        <-- optional: place the official bore Windows binary here
+  *.dll
+  data\
+```
+
+- **`bore.exe` is not bundled** by the repository or the GitHub Actions
+  workflow (`.github/workflows/release.yml` is intentionally unchanged: no
+  fragile download URL and no build-breaking failure when the binary is
+  missing). The Windows zip still builds and runs exactly as before; without
+  `bore.exe`, Windows **Start bore Tunnel** shows the friendly missing-binary
+  message and manual address sharing still works.
+- To enable the built-in tunnel on Windows, download the official `bore`
+  Windows release (`bore.exe`) from
+  <https://github.com/ekzhang/bore/releases>, then either:
+  1. place `bore.exe` next to `modsync.exe` inside the extracted Windows release
+     folder (preferred), or
+  2. put `bore.exe` somewhere on the system `PATH`.
+- `bore` only makes an outbound TCP connection to `bore.pub`; no router port
+  forwarding, firewall rule, admin privileges or VPN adapter is required.
+- If Windows was force-killed (e.g. Task Manager) a `bore.exe` child could
+  remain: end it in Task Manager or run `taskkill /IM bore.exe /F`. Normal
+  **Stop Hosting**, leaving Group Detail, closing the app, or deleting the group
+  kills it automatically.
 
 ## Phase 1 folder engine (kept and reused)
 
@@ -578,7 +726,9 @@ Notes:
   during development on this machine; GitHub Actions produces all three release
   artifacts.
 - The Windows release folder (`build\windows\x64\runner\Release\`) must be
-  shipped as a whole (`modsync.exe` + DLLs + `data\`).
+  shipped as a whole (`modsync.exe` + DLLs + `data\`). Optionally place the
+  official `bore.exe` next to `modsync.exe` before zipping to enable the
+  built-in tunnel (see [Where to place `bore.exe`](#where-to-place-boerexe-windows-packaging)).
 - If `flutter build windows` fails with *"Unable to find suitable Visual
   Studio toolchain"*, install VS 2022 Build Tools with **Desktop development
   with C++**, or use the CI workflow below.
@@ -596,10 +746,13 @@ Notes:
   secret is absent). The Android command is a plain
   `flutter build apk --release --split-per-abi` — Flutter 3.50 enforces its own
   minimum Gradle/AGP/Kotlin versions, so no validation-bypass flag is passed.
+  The workflow is unchanged by LAN Session Sharing and does **not** download or
+  bundle `bore.exe` (no fragile external URL; the Windows zip keeps working
+  without it and users can drop `bore.exe` next to `modsync.exe`).
 
 ## Tests
 
-`flutter test` runs 101 tests without touching Supabase, the network or real
+`flutter test` runs 124 tests without touching Supabase, the network or real
 plugins:
 
 - `test/folder_service_test.dart` — Phase 1 helpers, test-JAR builder and the
@@ -616,9 +769,18 @@ plugins:
   config with debug fallback and fail-fast on partial config, keeps R8/resource
   shrinking + proguard, `.gitignore` ignores keystores/`key.properties`, CI uses
   JDK 21 + decodes `ANDROID_KEYSTORE_BASE64` + exports env vars and keeps all
-  three artifacts/publishing, pubspec is `1.1.0+2`, and `supabase/schema.sql`
-  has the `users_profile` trigger, invite-code backfill/constraint/RPC and
-  history delete policy.
+  three artifacts/publishing, pubspec is `1.2.0+3`, and `supabase/schema.sql`
+  has the `users_profile` trigger, invite-code backfill/constraint/RPC,
+  history delete policy and `lan_sessions` table/grants/RLS/Realtime block.
+- `test/lan_session_test.dart` — `parseBoreAddress` (normal stdout/stderr, ANSI
+  color/OSC codes, case-insensitivity, invalid/out-of-range ports),
+  `validateLanPort`, `validateManualLanAddress` (domain, IPv4, bracketed IPv6,
+  newlines/spaces/bad ports/rejections), `LanSession` `toJson`/`fromJson`
+  round-trip + tolerant defaults + `copyWith`, and `LanTunnelService` (binary
+  lookup order next to `modsync.exe` then `PATH`, missing-binary message,
+  non-Windows platform guard never spawning, `bore local <port> --to bore.pub`
+  arguments + address parsing + `stop()` kill, 15 s-style timeout with stderr
+  excerpt + kill, early exit, invalid port rejection).
 - `test/app_update_test.dart` — semver parsing/comparison (`1.0.1 > 1.0.0`,
   `1.10.0 > 1.2.0`, `v` prefix, `+build`, malformed input), update URL
   validation, ABI selection (arm64 preferred, armv7 fallback, unknown → arm64,
@@ -640,13 +802,21 @@ plugins:
   owner Regenerate confirm/cancel + non-owner restriction, profile rename/delete
   (metadata only, real files kept), mod files search/filter + enable/disable
   toggle on disk + delete from detail, and Transfer History badges + Clear Old
-  History removing only old completed records.
+  History removing only old completed records. Phase 5 LAN flows: empty LAN
+  card → Host LAN dialog → manual address validation/sharing → active card →
+  Stop Hosting; active card address/host/note + Copy IP clipboard + non-host
+  hides Stop Hosting; session host and group owner both see Stop Hosting;
+  Realtime insert/update/inactive updates the card without refetch; Windows
+  dialog port validation, collapsible manual fallback and clean missing-`bore.exe`
+  failure without spawning/saving; leaving the screen unsubscribes the LAN
+  channel.
 
 Not covered by automated tests (needs a real device / backend): SAF folder
 pick / `pickFiles` on Android, drag-and-drop events on Windows, live Supabase
 Realtime over WebSocket, the update download browser launch, real GitHub
-Actions keystore decoding, and running `supabase/schema.sql` against the live
-database.
+Actions keystore decoding, running `supabase/schema.sql` against the live
+database, spawning a real `bore.exe` against `bore.pub`, and end-to-end
+Minecraft LAN connectivity through the tunnel.
 
 ## Troubleshooting
 
@@ -654,6 +824,12 @@ database.
 | --- | --- |
 | `permission denied for table …` (`42501`) or `relation "public.…" does not exist` (`42P01`) | `supabase/schema.sql` has not been applied. Run it in the SQL Editor. |
 | Realtime updates do not arrive / popup never shows | Re-run the Realtime section of `supabase/schema.sql` and verify `pg_publication_tables` lists `mod_recipients`, `mod_transfers`, `groups`, `group_members` (see query above). |
+| LAN card never updates live | Re-run `supabase/schema.sql`; confirm `supabase_realtime` lists `lan_sessions` (`select * from pg_publication_tables where tablename = 'lan_sessions';`) and RLS policy `lan_sessions_select_member` exists. |
+| *"bore.exe was not found…"* on Windows | Place the official `bore.exe` next to `modsync.exe` (or on `PATH`), or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
+| *"Timed out after 15s waiting for bore…"* | `bore.pub` was unreachable or slow; the child process is killed automatically. Check internet access and retry, or use a manual address. |
+| LAN Session button missing / cannot host on Android | Expected: Android never spawns `bore.exe`; only manual address sharing is offered. |
+| **Stop Hosting** missing | Only the current session host or the group owner can stop a LAN session. |
+| *"Could not start LAN session: … another row violates row-level security"* | Apply the Phase 5 `lan_sessions` policies from `supabase/schema.sql`; only group members can insert/update as themselves. |
 | Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.2.0`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
 | *"Could not find the function public.join_group_by_code"* | Run `supabase/schema.sql`. |
 | *"No invite code is configured on the server"* / *"Invalid invite code."* | Check `app_config.invite_code`; comparison is case-sensitive and trimmed. |
@@ -679,8 +855,13 @@ database.
 - In-app APK download/install (updates open the download URL in the browser).
 - Syncing local profiles between devices; profiles stay in `shared_preferences`.
 - True background / closed-app push notifications: no Firebase or FCM is
-  integrated in v1.1.0. Realtime popups only work while the app is running;
+  integrated in v1.2.0. Realtime popups only work while the app is running;
   closed-app notifications require a future Firebase Cloud Messaging (FCM)
   phase with a server-side push sender.
 - Real byte-level upload progress or resumable uploads (the batch UI reports
   `Uploading n/total...` per file, and each file is capped at 50 MB).
+- Bundling or auto-updating `bore.exe` in the repository/CI (place the official
+  binary next to `modsync.exe` or use a manual tunnel); VPN drivers, admin
+  privileges, native plugins and UDP/broadcast forwarding are intentionally out
+  of scope — LAN Session Sharing only runs a user-space `bore` TCP tunnel or
+  shares a manual address.

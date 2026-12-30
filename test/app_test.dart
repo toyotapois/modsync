@@ -8,9 +8,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:modsync/config.dart';
 import 'package:modsync/main.dart';
 import 'package:modsync/models/cloud_models.dart';
+import 'package:modsync/models/lan_session.dart';
 import 'package:modsync/models/mod_profile.dart';
+import 'package:modsync/screens/group_detail_screen.dart';
 import 'package:modsync/screens/inbox_screen.dart';
 import 'package:modsync/services/cloud_service.dart';
+import 'package:modsync/services/lan_tunnel_service.dart';
 import 'package:modsync/services/profile_store.dart';
 import 'package:modsync/services/realtime_events.dart';
 import 'package:modsync/services/update_service.dart';
@@ -250,6 +253,105 @@ class FakeCloudService extends CloudService {
     final ids = Set<TransferHistoryEntry>.identity()..addAll(eligible);
     historyEntries.removeWhere(ids.contains);
     return eligible.length;
+  }
+
+  // --- LAN sessions ---
+  LanSession? lanSession;
+  int fetchLanSessionCalls = 0;
+  String? fetchLanSessionError;
+  int startLanSessionCalls = 0;
+  final List<({String groupId, String address, String? note})>
+  startedLanSessions = [];
+  String? startLanSessionError;
+  final List<String> stoppedLanSessions = [];
+  String? stopLanSessionError;
+  final Map<String, String> usernames = <String, String>{
+    'u-alice': 'alice',
+    'u-bob': 'bob',
+    'u-carol': 'carol',
+    'u-dave': 'dave',
+  };
+  final List<String> usernameRequests = [];
+  final List<void Function(LanSession?)> lanSessionListeners = [];
+  int lanSubscribeCalls = 0;
+  int lanUnsubscribeCalls = 0;
+
+  @override
+  Future<LanSession?> fetchLanSession(String groupId) async {
+    fetchLanSessionCalls++;
+    if (fetchLanSessionError != null) {
+      throw CloudException(fetchLanSessionError!);
+    }
+    final session = lanSession;
+    if (session == null || session.groupId != groupId) return null;
+    return session;
+  }
+
+  @override
+  Future<LanSession> startLanSession({
+    required String groupId,
+    required String address,
+    String? note,
+  }) async {
+    startLanSessionCalls++;
+    final cleanNote = (note == null || note.trim().isEmpty)
+        ? null
+        : note.trim();
+    startedLanSessions.add((
+      groupId: groupId,
+      address: address.trim(),
+      note: cleanNote,
+    ));
+    if (startLanSessionError != null) {
+      throw CloudException(startLanSessionError!);
+    }
+    final session = LanSession(
+      groupId: groupId,
+      hostId: _userId,
+      address: address.trim(),
+      note: cleanNote,
+      isActive: true,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    lanSession = session;
+    emitLanSession(session);
+    return session;
+  }
+
+  @override
+  Future<void> stopLanSession(String groupId) async {
+    stoppedLanSessions.add(groupId);
+    if (stopLanSessionError != null) {
+      throw CloudException(stopLanSessionError!);
+    }
+    if (lanSession?.groupId == groupId) {
+      lanSession = null;
+      emitLanSession(null);
+    }
+  }
+
+  @override
+  Future<String> fetchUsername(String userId) async {
+    usernameRequests.add(userId);
+    return usernames[userId] ?? (userId == _userId ? _username : 'unknown');
+  }
+
+  @override
+  RealtimeSubscription subscribeToLanSession({
+    required String groupId,
+    required void Function(LanSession? session) onSession,
+  }) {
+    lanSubscribeCalls++;
+    lanSessionListeners.add(onSession);
+    return RealtimeSubscription(() async {
+      if (lanSessionListeners.remove(onSession)) lanUnsubscribeCalls++;
+    });
+  }
+
+  void emitLanSession(LanSession? session) {
+    for (final listener in List.of(lanSessionListeners)) {
+      listener(session);
+    }
   }
 
   // --- Updates / Realtime ---
@@ -602,6 +704,32 @@ Future<void> _settleIo(WidgetTester tester) async {
       break;
     }
   }
+  await tester.pumpAndSettle();
+}
+
+/// Pumps a standalone [GroupDetailScreen] inside a MaterialApp.
+Future<void> _pumpGroupDetail(
+  WidgetTester tester, {
+  required FakeCloudService cloud,
+  String groupId = 'g1',
+  LanTunnelService? tunnelService,
+}) async {
+  tester.view.physicalSize = const Size(1100, 2600);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: modSyncLightTheme(),
+      home: GroupDetailScreen(
+        key: UniqueKey(),
+        cloud: cloud,
+        groupId: groupId,
+        onSendMod: (_) async {},
+        tunnelService: tunnelService,
+      ),
+    ),
+  );
   await tester.pumpAndSettle();
 }
 
@@ -3073,6 +3201,335 @@ void main() {
         expect(find.text('old_pending.jar'), findsOneWidget);
         expect(find.text('old_sent_pending.jar'), findsNWidgets(2));
         expect(find.text('fresh.jar'), findsOneWidget);
+      },
+    );
+  });
+
+  group('Phase 5 LAN session sharing', () {
+    GroupDetail makeDetail({String createdBy = 'u-alice'}) {
+      return GroupDetail(
+        group: GroupInfo(
+          id: 'g1',
+          name: 'Survival Crew',
+          inviteCode: 'AB2CD',
+          createdBy: createdBy,
+          memberCount: 2,
+        ),
+        members: const <GroupMember>[
+          GroupMember(id: 'u-alice', username: 'alice'),
+          GroupMember(id: 'u-bob', username: 'bob'),
+        ],
+        transfers: const <GroupTransfer>[],
+      );
+    }
+
+    LanSession session({
+      String hostId = 'u-bob',
+      String address = 'bore.pub:34812',
+      String? note = '1.20.1 Fabric',
+      bool isActive = true,
+    }) {
+      return LanSession(
+        groupId: 'g1',
+        hostId: hostId,
+        address: address,
+        note: note,
+        isActive: isActive,
+        updatedAt: DateTime.utc(2026, 12, 30, 12),
+      );
+    }
+
+    String addressText(WidgetTester tester) {
+      return tester
+          .widget<SelectableText>(find.byKey(const ValueKey('lan-address')))
+          .data!;
+    }
+
+    testWidgets(
+      'empty card opens Host LAN; manual address sharing starts session',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+
+        await _pumpGroupDetail(tester, cloud: cloud);
+        expect(find.byKey(const ValueKey('lan-card')), findsOneWidget);
+        expect(find.text('LAN Session'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+        expect(find.text('Host LAN'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-address')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-stop-hosting')), findsNothing);
+        expect(cloud.fetchLanSessionCalls, 1);
+        expect(cloud.lanSubscribeCalls, 1);
+        expect(cloud.lanSessionListeners, hasLength(1));
+
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('lan-session-dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('Host LAN Session'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-manual-address-field')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
+        // Android / non-Windows never offers the bore port fields.
+        expect(find.byKey(const ValueKey('lan-port-field')), findsNothing);
+        expect(find.text('Start bore Tunnel'), findsNothing);
+
+        // Invalid manual address stays inline and never reaches the cloud.
+        await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Enter the public address (host:port).'),
+          findsOneWidget,
+        );
+        expect(cloud.startLanSessionCalls, 0);
+
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-manual-address-field')),
+          '  play.example.net:25565  ',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-note-field')),
+          '  1.20.1 Fabric  ',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
+        await tester.pumpAndSettle();
+
+        expect(cloud.startedLanSessions, [
+          (
+            groupId: 'g1',
+            address: 'play.example.net:25565',
+            note: '1.20.1 Fabric',
+          ),
+        ]);
+        expect(find.byKey(const ValueKey('lan-session-dialog')), findsNothing);
+        expect(addressText(tester), 'play.example.net:25565');
+        expect(find.text('Hosted by @alice'), findsOneWidget);
+        expect(find.text('1.20.1 Fabric'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-copy-ip')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-stop-hosting')), findsOneWidget);
+        expect(
+          find.text('LAN session is live at play.example.net:25565.'),
+          findsOneWidget,
+        );
+
+        // The host can stop hosting: DB row deleted and card returns to empty.
+        await tester.tap(find.byKey(const ValueKey('lan-stop-hosting')));
+        await tester.pumpAndSettle();
+        expect(cloud.stoppedLanSessions, ['g1']);
+        expect(find.byKey(const ValueKey('lan-address')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+        expect(find.text('LAN session stopped.'), findsOneWidget);
+
+        // Leaving the screen unsubscribes the LAN Realtime channel.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        expect(cloud.lanUnsubscribeCalls, 1);
+        expect(cloud.lanSessionListeners, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'active card shows address, host, note and Copy IP; non-host sees no Stop Hosting',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        cloud.lanSession = session();
+
+        await _pumpGroupDetail(tester, cloud: cloud);
+        expect(addressText(tester), 'bore.pub:34812');
+        expect(find.text('Hosted by @bob'), findsOneWidget);
+        expect(find.text('1.20.1 Fabric'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-copy-ip')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-host-button')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-stop-hosting')), findsNothing);
+
+        String? copied;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.setData') {
+            copied =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('lan-copy-ip')));
+        await tester.pumpAndSettle();
+        expect(copied, 'bore.pub:34812');
+        expect(find.text('LAN address bore.pub:34812 copied.'), findsOneWidget);
+        await _finishSnackBar(tester);
+
+        // A Realtime delete removes the card instantly without refetching.
+        cloud.lanSession = null;
+        cloud.emitLanSession(null);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('lan-address')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-stop-hosting')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+        expect(cloud.fetchLanSessionCalls, 1);
+      },
+    );
+
+    testWidgets('session host and group owner both see Stop Hosting', (
+      tester,
+    ) async {
+      // Alice hosts the session in Bob's group: host (not owner) can stop.
+      final hostCloud = FakeCloudService();
+      final hostedDetail = makeDetail(createdBy: 'u-bob');
+      hostCloud.groups.add(hostedDetail.group);
+      hostCloud.groupDetail = hostedDetail;
+      hostCloud.lanSession = session(hostId: 'u-alice');
+      await _pumpGroupDetail(tester, cloud: hostCloud);
+      expect(find.byKey(const ValueKey('lan-stop-hosting')), findsOneWidget);
+      expect(find.text('Stop Hosting'), findsOneWidget);
+      expect(find.text('Hosted by @alice'), findsOneWidget);
+
+      // Alice owns the group but Bob hosts: the owner can still stop it.
+      final ownerCloud = FakeCloudService();
+      final ownedDetail = makeDetail(createdBy: 'u-alice');
+      ownerCloud.groups.add(ownedDetail.group);
+      ownerCloud.groupDetail = ownedDetail;
+      ownerCloud.lanSession = session(hostId: 'u-bob');
+      await _pumpGroupDetail(tester, cloud: ownerCloud);
+      expect(find.byKey(const ValueKey('lan-stop-hosting')), findsOneWidget);
+      expect(find.text('Hosted by @bob'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('lan-stop-hosting')));
+      await tester.pumpAndSettle();
+      expect(ownerCloud.stoppedLanSessions, ['g1']);
+      expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+    });
+
+    testWidgets('Realtime insert, update and inactive events update the card', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final detail = makeDetail(createdBy: 'u-bob');
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+
+      await _pumpGroupDetail(tester, cloud: cloud);
+      expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+      expect(cloud.fetchLanSessionCalls, 1);
+
+      // INSERT
+      final inserted = session();
+      cloud.lanSession = inserted;
+      cloud.emitLanSession(inserted);
+      await tester.pumpAndSettle();
+      expect(addressText(tester), 'bore.pub:34812');
+      expect(find.text('Hosted by @bob'), findsOneWidget);
+      expect(find.byKey(const ValueKey('lan-host-button')), findsNothing);
+
+      // UPDATE: new address and note appear immediately.
+      final updated = session(address: 'bore.pub:40000', note: '1.21 Fabric');
+      cloud.lanSession = updated;
+      cloud.emitLanSession(updated);
+      await tester.pumpAndSettle();
+      expect(addressText(tester), 'bore.pub:40000');
+      expect(find.text('1.21 Fabric'), findsOneWidget);
+      expect(find.text('1.20.1 Fabric'), findsNothing);
+
+      // Inactive / DELETE: the session disappears, Host LAN returns.
+      cloud.emitLanSession(session(isActive: false));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('lan-address')), findsNothing);
+      expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+      expect(find.byKey(const ValueKey('lan-stop-hosting')), findsNothing);
+      expect(cloud.fetchLanSessionCalls, 1);
+    });
+
+    testWidgets(
+      'Windows Host LAN dialog validates port and fails cleanly when bore.exe is missing',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        try {
+          final cloud = FakeCloudService();
+          final detail = makeDetail();
+          cloud.groups.add(detail.group);
+          cloud.groupDetail = detail;
+          final emptyDir = Directory.systemTemp.createTempSync(
+            'modsync_bore_missing_ui_',
+          );
+          addTearDown(() {
+            if (emptyDir.existsSync()) emptyDir.deleteSync(recursive: true);
+          });
+          final tunnel = LanTunnelService(
+            isWindows: true,
+            resolvedExecutable:
+                '${emptyDir.path}${Platform.pathSeparator}modsync.exe',
+            environment: const <String, String>{'PATH': ''},
+          );
+
+          await _pumpGroupDetail(tester, cloud: cloud, tunnelService: tunnel);
+          await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const ValueKey('lan-session-dialog')),
+            findsOneWidget,
+          );
+          expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
+          expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
+          expect(find.text('Start bore Tunnel'), findsOneWidget);
+          expect(find.text('Or share address manually'), findsOneWidget);
+
+          // Empty and out-of-range ports show inline errors.
+          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
+          await tester.pumpAndSettle();
+          expect(find.text('Enter the Minecraft LAN port.'), findsOneWidget);
+          await tester.enterText(
+            find.byKey(const ValueKey('lan-port-field')),
+            '70000',
+          );
+          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
+          await tester.pumpAndSettle();
+          expect(
+            find.text('The port must be between 1 and 65535.'),
+            findsOneWidget,
+          );
+          expect(cloud.startLanSessionCalls, 0);
+
+          // Valid port, but bore.exe is absent: friendly message, no session.
+          await tester.enterText(
+            find.byKey(const ValueKey('lan-port-field')),
+            '54321',
+          );
+          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
+          await _settleIo(tester);
+
+          expect(cloud.startLanSessionCalls, 0);
+          expect(
+            find.textContaining(
+              'Could not start LAN session: bore.exe was not found',
+            ),
+            findsOneWidget,
+          );
+          expect(find.textContaining('next to modsync.exe'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('lan-session-dialog')),
+            findsNothing,
+          );
+          expect(find.byKey(const ValueKey('lan-starting')), findsNothing);
+          expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
       },
     );
   });

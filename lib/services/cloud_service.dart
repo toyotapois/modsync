@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config.dart';
 import '../models/cloud_models.dart';
+import '../models/lan_session.dart';
 import '../models/mod_profile.dart';
 import '../utils/app_update.dart';
 import '../utils/auth_identity.dart';
@@ -13,6 +14,7 @@ import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
 import '../utils/history.dart';
 import '../utils/ids.dart';
+import '../utils/lan_address.dart';
 import 'realtime_events.dart';
 
 /// Everything ModSync talks to in Supabase: Auth, Postgres tables and the
@@ -724,6 +726,77 @@ class CloudService extends ChangeNotifier {
     return cleared;
   }
 
+  // --- LAN session sharing --------------------------------------------------
+
+  static const String _lanSessionColumns =
+      'group_id, host_id, address, note, is_active, updated_at';
+
+  /// The current LAN session row for [groupId], or `null` when nobody shares
+  /// one. RLS only returns rows to members of the group.
+  Future<LanSession?> fetchLanSession(String groupId) async {
+    _requireUserId();
+    final row = await client
+        .from('lan_sessions')
+        .select(_lanSessionColumns)
+        .eq('group_id', groupId)
+        .maybeSingle();
+    return row == null ? null : LanSession.fromJson(row);
+  }
+
+  /// Creates or replaces the group's LAN session as the signed-in host.
+  ///
+  /// The address is validated with [validateManualLanAddress] and the optional
+  /// note is trimmed/limited to [lanNoteMaxLength]. RLS only allows group
+  /// members to upsert a row whose `host_id` is themselves.
+  Future<LanSession> startLanSession({
+    required String groupId,
+    required String address,
+    String? note,
+  }) async {
+    final uid = _requireUserId();
+    final cleanAddress = address.trim();
+    final addressProblem = validateManualLanAddress(cleanAddress);
+    if (addressProblem != null) throw CloudException(addressProblem);
+    final cleanNote = normalizeLanNote(note);
+    if (cleanNote != null && cleanNote.length > lanNoteMaxLength) {
+      throw CloudException(
+        'The note can be at most $lanNoteMaxLength characters.',
+      );
+    }
+    final row = await client
+        .from('lan_sessions')
+        .upsert(<String, dynamic>{
+          'group_id': groupId,
+          'host_id': uid,
+          'address': cleanAddress,
+          'note': cleanNote,
+          'is_active': true,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        }, onConflict: 'group_id')
+        .select(_lanSessionColumns)
+        .single();
+    return LanSession.fromJson(row);
+  }
+
+  /// Removes the group's LAN session. Allowed by RLS for the session host or
+  /// the group's owner; deleting an already removed session is a no-op.
+  Future<void> stopLanSession(String groupId) async {
+    _requireUserId();
+    await client.from('lan_sessions').delete().eq('group_id', groupId);
+  }
+
+  /// Resolves a user's `users_profile.username`, falling back to `unknown`
+  /// when the profile row is missing or the lookup fails.
+  Future<String> fetchUsername(String userId) async {
+    if (userId.isEmpty) return 'unknown';
+    try {
+      final names = await _usernamesFor(<String>[userId]);
+      return names[userId] ?? 'unknown';
+    } catch (_) {
+      return 'unknown';
+    }
+  }
+
   // --- Groups ---------------------------------------------------------------
 
   /// Groups the current user belongs to, newest first.
@@ -1291,6 +1364,56 @@ class CloudService extends ChangeNotifier {
         schema: 'public',
         table: 'group_members',
         callback: callback,
+      );
+      return _subscribeChannel(channel);
+    } catch (_) {
+      return RealtimeSubscription.noop();
+    }
+  }
+
+  /// Listens for INSERT/UPDATE/DELETE on `lan_sessions` for one group.
+  ///
+  /// [onSession] receives the active [LanSession] on insert/update, or `null`
+  /// on delete or when a row is updated to `is_active = false`.
+  RealtimeSubscription subscribeToLanSession({
+    required String groupId,
+    required void Function(LanSession? session) onSession,
+  }) {
+    final c = _client;
+    final uid = _user?.id;
+    if (c == null || uid == null || groupId.isEmpty) {
+      return RealtimeSubscription.noop();
+    }
+    try {
+      final channel = c.channel('modsync:lan:$groupId:${++_channelSeq}');
+      channel.onPostgresChanges(
+        event: PostgresChangeEvent.all,
+        schema: 'public',
+        table: 'lan_sessions',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'group_id',
+          value: groupId,
+        ),
+        callback: (payload) {
+          try {
+            if (payload.eventType == PostgresChangeEvent.delete) {
+              onSession(null);
+              return;
+            }
+            final record = payload.newRecord;
+            if (record['group_id'] == null || record['address'] == null) {
+              onSession(null);
+              return;
+            }
+            final session = LanSession.fromJson(
+              Map<String, dynamic>.from(record),
+            );
+            onSession(session.isActive ? session : null);
+          } catch (_) {
+            // A malformed payload must never crash the Realtime callback.
+          }
+        },
       );
       return _subscribeChannel(channel);
     } catch (_) {

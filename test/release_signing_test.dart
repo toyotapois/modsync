@@ -79,8 +79,8 @@ void main() {
       },
     );
 
-    test('pubspec version is bumped to 1.1.0+2', () {
-      expect(pubspec, contains('version: 1.1.0+2'));
+    test('pubspec version is bumped to 1.2.0+3', () {
+      expect(pubspec, contains('version: 1.2.0+3'));
     });
 
     test('schema hardens users_profile, triggers, invite codes and history', () {
@@ -123,6 +123,56 @@ void main() {
       expect(schema, contains("key = 'invite_code'"));
       expect(schema, contains('file_size_limit'));
       expect(schema, contains('52428800'));
+
+      // Phase 5: LAN Session Sharing table, grants, RLS and Realtime block.
+      expect(
+        schema,
+        contains('create table if not exists public.lan_sessions'),
+      );
+      expect(
+        schema,
+        contains(
+          'group_id uuid primary key references public.groups (id) on delete cascade',
+        ),
+      );
+      expect(
+        schema,
+        contains(
+          'host_id uuid not null references auth.users (id) on delete cascade',
+        ),
+      );
+      expect(schema, contains('is_active boolean not null default true'));
+      expect(schema, contains('updated_at timestamptz not null default now()'));
+      expect(
+        schema,
+        contains('revoke all on public.lan_sessions from anon, authenticated'),
+      );
+      expect(
+        schema,
+        contains(
+          'grant select, insert, update, delete on public.lan_sessions to authenticated',
+        ),
+      );
+      expect(
+        schema,
+        contains('alter table public.lan_sessions enable row level security'),
+      );
+      expect(schema, contains('lan_sessions_select_member'));
+      expect(schema, contains('lan_sessions_insert_host'));
+      expect(schema, contains('lan_sessions_update_host'));
+      expect(schema, contains('lan_sessions_delete_host_or_owner'));
+      expect(schema, contains('public.is_group_owner(group_id)'));
+      expect(
+        schema,
+        contains('alter table public.lan_sessions replica identity full'),
+      );
+      expect(schema, contains("tablename = 'lan_sessions'"));
+      expect(
+        schema,
+        contains(
+          'alter publication supabase_realtime add table public.lan_sessions',
+        ),
+      );
     });
   });
 }

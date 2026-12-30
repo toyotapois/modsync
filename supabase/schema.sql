@@ -1,9 +1,10 @@
 -- ============================================================================
--- ModSync - Supabase schema for Phase 4 v1.1.0 (adds the auth -> users_profile
--- trigger, invite_code hardening + backfill + BEFORE INSERT generator,
--- history-cleanup RLS delete policy, plus everything from Phases 2-3).
+-- ModSync - Supabase schema for Phase 5 v1.2.0 (adds LAN Session Sharing:
+-- public.lan_sessions + member/host/owner RLS + Realtime publication, plus the
+-- Phase 4 users_profile trigger, invite_code hardening + backfill + generator,
+-- history-cleanup delete policy and everything from Phases 2-3).
 -- NON-DESTRUCTIVE + IDEMPOTENT: safe to run on a fresh project or on top of
--- an existing Phase 2/3 database. The public user table is always
+-- an existing Phase 2/3/4 database. The public user table is always
 -- `public.users_profile` (there is no separate profiles table).
 -- ============================================================================
 
@@ -12,6 +13,7 @@
 --    Uncomment only if you really want to wipe all ModSync tables.
 -- ---------------------------------------------------------------------------
 -- drop table if exists
+--   public.lan_sessions,
 --   public.mod_recipients,
 --   public.mod_transfers,
 --   public.group_members,
@@ -130,6 +132,19 @@ create index if not exists mod_recipients_recipient_status_idx
   on public.mod_recipients (recipient_id, status);
 create index if not exists mod_recipients_transfer_id_idx
   on public.mod_recipients (transfer_id);
+
+-- Phase 5: LAN Session Sharing. One live session per group (group_id is both
+-- PK and FK, so deleting a group removes its session automatically). `address`
+-- is a public host:port such as `bore.pub:34812` or a manual playit.gg / e4mc
+-- / ZeroTier address; `note` is an optional modpack / Minecraft version hint.
+create table if not exists public.lan_sessions (
+  group_id uuid primary key references public.groups (id) on delete cascade,
+  host_id uuid not null references auth.users (id) on delete cascade,
+  address text not null,
+  note text,
+  is_active boolean not null default true,
+  updated_at timestamptz not null default now()
+);
 
 -- Safety net for tables created by an earlier version of this schema.
 alter table public.users_profile
@@ -264,8 +279,8 @@ end $$;
 insert into public.app_config (key, value)
 values
   ('invite_code', 'MODSYNC'),
-  ('latest_version', '1.1.0'),
-  ('update_notes', 'Phase 4: batch and profile send, invite code UI, transfer history, profile tools.'),
+  ('latest_version', '1.2.0'),
+  ('update_notes', 'Phase 5: LAN Session Sharing with bore tunnel and manual address fallback.'),
   ('update_url_android_arm64',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-arm64-v8a-release.apk'),
   ('update_url_android_armv7',
@@ -431,6 +446,10 @@ revoke all on public.mod_recipients from anon, authenticated;
 grant select, insert, delete on public.mod_recipients to authenticated;
 grant update (status, responded_at) on public.mod_recipients to authenticated;
 
+-- Phase 5: LAN session sharing privileges.
+revoke all on public.lan_sessions from anon, authenticated;
+grant select, insert, update, delete on public.lan_sessions to authenticated;
+
 -- ---------------------------------------------------------------------------
 -- 4) Row Level Security
 -- ---------------------------------------------------------------------------
@@ -440,6 +459,7 @@ alter table public.groups enable row level security;
 alter table public.group_members enable row level security;
 alter table public.mod_transfers enable row level security;
 alter table public.mod_recipients enable row level security;
+alter table public.lan_sessions enable row level security;
 
 drop policy if exists app_config_read on public.app_config;
 create policy app_config_read on public.app_config
@@ -548,6 +568,44 @@ create policy mod_recipients_delete_own_history on public.mod_recipients
   for delete to authenticated
   using (recipient_id = auth.uid() and status <> 'pending');
 
+-- Phase 5: LAN session sharing RLS.
+-- Select: only members of the group can see its session.
+drop policy if exists lan_sessions_select_member on public.lan_sessions;
+create policy lan_sessions_select_member on public.lan_sessions
+  for select to authenticated
+  using (public.is_group_member(group_id));
+
+-- Insert/update: only group members may share, and only as themselves
+-- (host_id = auth.uid()).
+drop policy if exists lan_sessions_insert_host on public.lan_sessions;
+create policy lan_sessions_insert_host on public.lan_sessions
+  for insert to authenticated
+  with check (
+    host_id = auth.uid()
+    and public.is_group_member(group_id)
+  );
+
+drop policy if exists lan_sessions_update_host on public.lan_sessions;
+create policy lan_sessions_update_host on public.lan_sessions
+  for update to authenticated
+  using (
+    host_id = auth.uid()
+    and public.is_group_member(group_id)
+  )
+  with check (
+    host_id = auth.uid()
+    and public.is_group_member(group_id)
+  );
+
+-- Delete: the session host or the group's owner can stop sharing.
+drop policy if exists lan_sessions_delete_host_or_owner on public.lan_sessions;
+create policy lan_sessions_delete_host_or_owner on public.lan_sessions
+  for delete to authenticated
+  using (
+    host_id = auth.uid()
+    or public.is_group_owner(group_id)
+  );
+
 -- ---------------------------------------------------------------------------
 -- 5) Storage: private `mods` bucket + object policies
 -- ---------------------------------------------------------------------------
@@ -605,6 +663,7 @@ alter table public.mod_recipients replica identity full;
 alter table public.mod_transfers replica identity full;
 alter table public.groups replica identity full;
 alter table public.group_members replica identity full;
+alter table public.lan_sessions replica identity full;
 
 -- Add the four tables to Supabase's realtime publication idempotently.
 do $$
@@ -631,6 +690,22 @@ end $$;
 do $$
 begin
   alter publication supabase_realtime add table public.group_members;
+exception
+  when duplicate_object then null;
+end $$;
+
+-- Phase 5: add lan_sessions to the Realtime publication only when missing.
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'lan_sessions'
+  ) then
+    alter publication supabase_realtime add table public.lan_sessions;
+  end if;
 exception
   when duplicate_object then null;
 end $$;
