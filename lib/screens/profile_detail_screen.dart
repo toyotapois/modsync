@@ -57,39 +57,43 @@ class _ProfileDetailScreenState extends State<ProfileDetailScreen> {
       );
   }
 
-  Future<void> _confirmRemove(ModProfile profile) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) {
-        final colors = Theme.of(dialogContext).colorScheme;
-        return AlertDialog(
-          icon: Icon(Icons.delete_outline, color: colors.error),
-          title: const Text('Remove profile?'),
-          content: Text(
-            'Remove "${profile.name}" from this device?\n\n'
-            'Files in its mods folder are not deleted. Mods already installed '
-            'there stay in the folder.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: colors.error,
-                foregroundColor: colors.onError,
-              ),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Remove'),
-            ),
-          ],
-        );
-      },
+  Future<void> _editProfile(ModProfile profile) async {
+    final saved = await showProfileFormDialog(
+      context,
+      store: widget.store,
+      existing: profile,
     );
-    if (confirmed != true || !mounted) return;
+    if (saved == true && mounted) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Profile updated.'),
+            duration: Duration(seconds: 3),
+          ),
+        );
+    }
+  }
+
+  Future<void> _deleteProfile(ModProfile profile) async {
+    final confirmed = await confirmDeleteProfile(context, profile);
+    if (!confirmed || !mounted) return;
     await widget.store.remove(profile.id);
-    if (mounted) Navigator.of(context).pop();
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'Deleted profile "${profile.name}". Its mods folder was not '
+            'changed.',
+          ),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    Navigator.of(context).pop();
   }
 
   @override
@@ -112,27 +116,24 @@ class _ProfileDetailScreenState extends State<ProfileDetailScreen> {
             actions: [
               IconButton(
                 key: const ValueKey('edit-profile'),
-                tooltip: 'Edit profile',
+                tooltip: 'Rename / Edit profile',
                 icon: const Icon(Icons.edit_outlined),
-                onPressed: () => showProfileFormDialog(
-                  context,
-                  store: widget.store,
-                  existing: profile,
-                ),
+                onPressed: () => _editProfile(profile),
               ),
               PopupMenuButton<String>(
+                key: const ValueKey('profile-more-menu'),
                 tooltip: 'More options',
                 onSelected: (value) {
-                  if (value == 'remove') _confirmRemove(profile);
+                  if (value == 'delete') _deleteProfile(profile);
                 },
                 itemBuilder: (_) => const [
                   PopupMenuItem<String>(
-                    value: 'remove',
+                    value: 'delete',
                     child: Row(
                       children: [
                         Icon(Icons.delete_outline, size: 18),
                         SizedBox(width: 8),
-                        Text('Remove profile'),
+                        Text('Delete profile'),
                       ],
                     ),
                   ),

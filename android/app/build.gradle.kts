@@ -1,3 +1,5 @@
+import java.io.FileInputStream
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,6 +9,45 @@ plugins {
     // plugin, declared in settings.gradle.kts, to this module automatically.
     // The Flutter Gradle Plugin must be applied after the Android Gradle plugin.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// --- Release signing ---------------------------------------------------------
+// Credentials are read from environment variables (CI) or android/key.properties
+// (local machine). Never commit the keystore or key.properties (see .gitignore).
+// When no signing values are present at all, release builds fall back to the
+// debug signing config so `flutter run --release` / local builds keep working.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
+fun signingValue(envName: String, propertyName: String): String? {
+    val fromEnv = System.getenv(envName)?.trim()
+    if (!fromEnv.isNullOrEmpty()) return fromEnv
+    val fromFile = keystoreProperties.getProperty(propertyName)?.trim()
+    return fromFile?.takeIf { it.isNotEmpty() }
+}
+
+val releaseKeystorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseKeystorePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("ANDROID_KEY_PASSWORD", "keyPassword")
+val releaseSigningValues = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+)
+val hasReleaseKeystore = releaseSigningValues.all { !it.isNullOrEmpty() }
+if (!hasReleaseKeystore && releaseSigningValues.any { !it.isNullOrEmpty() }) {
+    throw GradleException(
+        "Incomplete Android release signing configuration. Set all of " +
+            "ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS " +
+            "and ANDROID_KEY_PASSWORD (or storeFile, storePassword, keyAlias and " +
+            "keyPassword in android/key.properties), or leave all of them unset " +
+            "to fall back to debug signing."
+    )
 }
 
 android {
@@ -30,12 +71,33 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val store = file(releaseKeystorePath!!)
+                if (!store.exists()) {
+                    throw GradleException(
+                        "Release keystore not found at \"${store.absolutePath}\". " +
+                            "Check ANDROID_KEYSTORE_PATH / key.properties storeFile."
+                    )
+                }
+                storeFile = store
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Signed with the debug keys for now, so `flutter build apk` and
-            // `flutter run --release` work out of the box. Replace with a real
-            // signing config before distributing.
-            signingConfig = signingConfigs.getByName("debug")
+            // Real release keystore when configured, otherwise the debug key so
+            // local release builds still work out of the box.
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
 
             // Phase 3 release optimization: R8 code shrinking + resource
             // shrinking. Keep rules for the Flutter embedding, Android SAF,

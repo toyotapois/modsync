@@ -6,25 +6,50 @@ import '../widgets/common.dart';
 import '../widgets/profile_form_dialog.dart';
 import 'profile_detail_screen.dart';
 
-/// Lists the local profiles and lets the user create new ones.
+/// Lists the local profiles and lets the user create, rename/edit or delete
+/// them. Deleting a profile removes only app metadata; the mods folder is
+/// never touched.
 class ProfilesScreen extends StatelessWidget {
   const ProfilesScreen({super.key, required this.store});
 
   final ProfileStore store;
 
+  void _showSnack(BuildContext context, String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+      );
+  }
+
   Future<void> _newProfile(BuildContext context) async {
     final saved = await showProfileFormDialog(context, store: store);
     if (saved == true && context.mounted) {
-      final messenger = ScaffoldMessenger.maybeOf(context);
-      messenger
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(
-            content: Text('Profile created.'),
-            duration: Duration(seconds: 3),
-          ),
-        );
+      _showSnack(context, 'Profile created.');
     }
+  }
+
+  Future<void> _editProfile(BuildContext context, ModProfile profile) async {
+    final saved = await showProfileFormDialog(
+      context,
+      store: store,
+      existing: profile,
+    );
+    if (saved == true && context.mounted) {
+      _showSnack(context, 'Profile updated.');
+    }
+  }
+
+  Future<void> _deleteProfile(BuildContext context, ModProfile profile) async {
+    final confirmed = await confirmDeleteProfile(context, profile);
+    if (!confirmed || !context.mounted) return;
+    await store.remove(profile.id);
+    if (!context.mounted) return;
+    _showSnack(
+      context,
+      'Deleted profile "${profile.name}". Its mods folder was not changed.',
+    );
   }
 
   void _openProfile(BuildContext context, ModProfile profile) {
@@ -122,6 +147,8 @@ class ProfilesScreen extends StatelessWidget {
                     _ProfileCard(
                       profile: profile,
                       onTap: () => _openProfile(context, profile),
+                      onEdit: () => _editProfile(context, profile),
+                      onDelete: () => _deleteProfile(context, profile),
                     ),
                     const SizedBox(height: 10),
                   ],
@@ -136,10 +163,17 @@ class ProfilesScreen extends StatelessWidget {
 }
 
 class _ProfileCard extends StatelessWidget {
-  const _ProfileCard({required this.profile, required this.onTap});
+  const _ProfileCard({
+    required this.profile,
+    required this.onTap,
+    required this.onEdit,
+    required this.onDelete,
+  });
 
   final ModProfile profile;
   final VoidCallback onTap;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -151,7 +185,7 @@ class _ProfileCard extends StatelessWidget {
         key: ValueKey('profile-${profile.id}'),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.fromLTRB(14, 14, 4, 14),
           child: Row(
             children: [
               Container(
@@ -210,7 +244,36 @@ class _ProfileCard extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 6),
+              PopupMenuButton<String>(
+                key: ValueKey('profile-menu-${profile.id}'),
+                tooltip: 'Profile options',
+                onSelected: (value) {
+                  if (value == 'edit') onEdit();
+                  if (value == 'delete') onDelete();
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem<String>(
+                    value: 'edit',
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('Rename / Edit'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'delete',
+                    child: Row(
+                      children: [
+                        Icon(Icons.delete_outline, size: 18),
+                        SizedBox(width: 8),
+                        Text('Delete'),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
               Icon(Icons.chevron_right, color: colors.onSurfaceVariant),
             ],
           ),

@@ -1,13 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../services/cloud_service.dart';
+import '../services/profile_store.dart';
 import 'send_mod_form.dart';
 
 /// Android "Send Mod" dialog: the same form as the Windows screen, without
-/// drag & drop. Resolves to `true` when a mod was sent successfully.
+/// drag & drop. Resolves to `true` when the batch finished with at least one
+/// mod sent successfully.
 Future<bool?> showSendModDialog(
   BuildContext context, {
   required CloudService cloud,
+  ProfileStore? profiles,
   String? initialGroupId,
 }) {
   return showDialog<bool>(
@@ -48,6 +51,7 @@ Future<bool?> showSendModDialog(
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
                   child: SendModForm(
                     cloud: cloud,
+                    profiles: profiles,
                     initialGroupId: initialGroupId,
                     onSent: (_) => Navigator.of(dialogContext).pop(true),
                   ),

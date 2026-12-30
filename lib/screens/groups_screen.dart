@@ -12,7 +12,7 @@ import '../widgets/text_prompt_dialog.dart';
 import 'group_detail_screen.dart';
 
 /// Groups tab: list of groups the user belongs to, plus "New Group" and
-/// "Join with Code".
+/// "Join by Code" (calls the `join_group_by_code` RPC).
 class GroupsScreen extends StatefulWidget {
   const GroupsScreen({super.key, required this.cloud, required this.onSendMod});
 
@@ -197,14 +197,7 @@ class GroupsScreenState extends State<GroupsScreen>
           textCapitalization: TextCapitalization.characters,
           fieldKey: const ValueKey('join-group-code'),
           confirmKey: const ValueKey('join-group-confirm'),
-          validator: (value) {
-            final code = normalizeInviteCode(value ?? '');
-            if (code.isEmpty) return 'Enter the invite code.';
-            if (code.length != inviteCodeLength) {
-              return 'Invite codes are $inviteCodeLength characters long.';
-            }
-            return null;
-          },
+          validator: (value) => inviteCodeValidationMessage(value ?? ''),
           onSubmit: (value) async {
             joined = await widget.cloud.joinGroupByCode(value);
           },
@@ -292,7 +285,7 @@ class GroupsScreenState extends State<GroupsScreen>
                         key: const ValueKey('join-group'),
                         onPressed: _openingDialog ? null : _joinGroup,
                         icon: const Icon(Icons.vpn_key_outlined),
-                        label: const Text('Join with Code'),
+                        label: const Text('Join by Code'),
                       ),
                     ],
                   ),
@@ -342,7 +335,7 @@ class GroupsScreenState extends State<GroupsScreen>
                       message:
                           'No groups yet.\n'
                           'Tap "New Group" to start one and get an invite '
-                          'code, or tap "Join with Code" to enter a friend\'s '
+                          'code, or tap "Join by Code" to enter a friend\'s '
                           'code.',
                     ),
                   ),

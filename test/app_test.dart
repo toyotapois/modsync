@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,7 @@ import 'package:modsync/theme.dart';
 import 'package:modsync/utils/app_update.dart';
 import 'package:modsync/utils/auth_identity.dart';
 import 'package:modsync/utils/cloud_errors.dart';
+import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
 import 'package:modsync/widgets/send_mod_form.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -180,6 +182,75 @@ class FakeCloudService extends CloudService {
   final List<String> deletedGroupIds = [];
   String? deleteGroupError;
   final List<({String groupId, String username})> addedMembers = [];
+  final List<String> regeneratedGroupIds = [];
+  String? regenerateInviteError;
+  int _regenSeq = 0;
+
+  @override
+  Future<GroupInfo> regenerateInviteCode(String groupId) async {
+    regeneratedGroupIds.add(groupId);
+    if (regenerateInviteError != null) {
+      throw CloudException(regenerateInviteError!);
+    }
+    final index = groups.indexWhere((group) => group.id == groupId);
+    if (index < 0) {
+      throw const CloudException(
+        'Only the group owner can regenerate the invite code, or the group '
+        'was deleted.',
+      );
+    }
+    final old = groups[index];
+    final updated = GroupInfo(
+      id: old.id,
+      name: old.name,
+      inviteCode: 'RG${(++_regenSeq).toString().padLeft(3, '0')}',
+      createdBy: old.createdBy,
+      memberCount: old.memberCount,
+      createdAt: old.createdAt,
+    );
+    groups[index] = updated;
+    final detail = groupDetail;
+    if (detail != null && detail.group.id == groupId) {
+      groupDetail = GroupDetail(
+        group: updated,
+        members: detail.members,
+        transfers: detail.transfers,
+      );
+    }
+    return updated;
+  }
+
+  // --- History ---
+  final List<TransferHistoryEntry> historyEntries = [];
+  int fetchHistoryCalls = 0;
+  int clearOldHistoryCalls = 0;
+  String? fetchHistoryError;
+  String? clearOldHistoryError;
+
+  @override
+  Future<List<TransferHistoryEntry>> fetchTransferHistory({
+    int limit = 60,
+  }) async {
+    fetchHistoryCalls++;
+    if (fetchHistoryError != null) throw CloudException(fetchHistoryError!);
+    return sortHistoryNewestFirst(historyEntries, limit: limit);
+  }
+
+  @override
+  Future<int> clearOldHistory({Duration maxAge = historyRetention}) async {
+    clearOldHistoryCalls++;
+    if (clearOldHistoryError != null) {
+      throw CloudException(clearOldHistoryError!);
+    }
+    final eligible = oldHistoryEntries(
+      historyEntries,
+      DateTime.now(),
+      maxAge: maxAge,
+    );
+    final ids = Set<TransferHistoryEntry>.identity()..addAll(eligible);
+    historyEntries.removeWhere(ids.contains);
+    return eligible.length;
+  }
 
   // --- Updates / Realtime ---
   Map<String, String> appConfig = const <String, String>{};
@@ -269,6 +340,10 @@ class FakeCloudService extends CloudService {
   sentMods = [];
   String? sendModError;
 
+  /// Optional gate awaited inside [sendMod] so tests can observe batch
+  /// progress between uploads.
+  Future<void> Function(String fileName)? sendModHook;
+
   @override
   Future<List<GroupInfo>> fetchMyGroups() async {
     if (fetchGroupsError != null) throw CloudException(fetchGroupsError!);
@@ -349,6 +424,8 @@ class FakeCloudService extends CloudService {
       groupId: groupId,
       recipientUsername: recipientUsername,
     ));
+    final hook = sendModHook;
+    if (hook != null) await hook(fileName);
     if (sendModError != null) throw CloudException(sendModError!);
     if (groupId != null) {
       final group = groups.firstWhere(
@@ -492,12 +569,36 @@ Future<void> _settleIo(WidgetTester tester) async {
   // Real dart:io file access/save runs outside the fake-async clock. Wait at
   // least ~0.4s of real time so the install, save and cleanup all complete
   // (busy buttons are disabled while working, without an animating spinner).
-  for (var i = 0; i < 60; i++) {
+  bool stillBusy() {
+    if (find.byType(CircularProgressIndicator).evaluate().isNotEmpty) {
+      return true;
+    }
+    // The Accept workflow keeps its card busy while the 3-way conflict dialog
+    // waits for the user, so stop settling once that dialog is on screen.
+    if (find
+        .byKey(const ValueKey('overwrite-conflict-dialog'))
+        .evaluate()
+        .isNotEmpty) {
+      return false;
+    }
+    for (final label in <String>[
+      'Working...',
+      'Accepting...',
+      'Rejecting...',
+      'Uploading...',
+      'Reading profile...',
+    ]) {
+      if (find.text(label).evaluate().isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  for (var i = 0; i < 300; i++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 20)),
     );
     await tester.pump();
-    if (find.byType(CircularProgressIndicator).evaluate().isEmpty && i >= 19) {
+    if (!stillBusy() && i >= 19) {
       break;
     }
   }
@@ -513,6 +614,39 @@ Future<void> _finishSnackBar(WidgetTester tester) async {
 /// Advances fake time past the Realtime debounce timers and settles the UI.
 Future<void> _pumpRealtime(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 300));
+  await tester.pumpAndSettle();
+}
+
+/// Pumps a standalone [SendModForm] inside a MaterialApp/Scaffold.
+Future<void> _pumpSendForm(
+  WidgetTester tester, {
+  required FakeCloudService cloud,
+  ProfileStore? profiles,
+  String? initialGroupId,
+  Future<({String name, Uint8List bytes})?> Function()? pickFileOverride,
+  Future<List<({String name, Uint8List bytes})>?> Function()? pickFilesOverride,
+}) async {
+  tester.view.physicalSize = const Size(1000, 3600);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: modSyncLightTheme(),
+      home: Scaffold(
+        body: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: SendModForm(
+            cloud: cloud,
+            profiles: profiles,
+            initialGroupId: initialGroupId,
+            pickFileOverride: pickFileOverride,
+            pickFilesOverride: pickFilesOverride,
+          ),
+        ),
+      ),
+    ),
+  );
   await tester.pumpAndSettle();
 }
 
@@ -2179,5 +2313,767 @@ void main() {
         findsOneWidget,
       );
     });
+  });
+
+  group('Phase 4 upload conflict dialog', () {
+    testWidgets(
+      'Cancel keeps the transfer pending; Keep Existing keeps the file and answers',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final newBytes = Uint8List.fromList(<int>[9, 9, 9]);
+        cloud.inboxItems.add(_inboxItem());
+        cloud.downloads['t1/cool_mod.jar'] = newBytes;
+        final dir = _tempDir('conflict_keep');
+        final existingFile = File(
+          '${dir.path}${Platform.pathSeparator}cool_mod.jar',
+        );
+        existingFile.writeAsBytesSync(<int>[1, 1, 1]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Forge Main', folder: dir.path),
+        ]);
+
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+
+        // First Accept opens the 3-way conflict dialog; Cancel leaves the item
+        // pending, keeps the existing file and does not answer the transfer.
+        await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+        await _settleIo(tester);
+        expect(
+          find.byKey(const ValueKey('overwrite-conflict-dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('Mod already exists'), findsOneWidget);
+        expect(find.text('Overwrite'), findsOneWidget);
+        expect(find.text('Keep Existing'), findsOneWidget);
+        expect(find.text('Cancel'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('conflict-cancel')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('overwrite-conflict-dialog')),
+          findsNothing,
+        );
+        expect(existingFile.readAsBytesSync(), <int>[1, 1, 1]);
+        expect(cloud.responses, isEmpty);
+        expect(cloud.cleanups, isEmpty);
+        expect(find.text('cool_mod.jar'), findsOneWidget);
+
+        // Accept again and choose Keep Existing: old bytes stay, transfer is
+        // accepted and cleaned up.
+        await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+        await _settleIo(tester);
+        await tester.tap(find.byKey(const ValueKey('conflict-keep')));
+        await _settleIo(tester);
+
+        expect(existingFile.readAsBytesSync(), <int>[1, 1, 1]);
+        expect(cloud.responses.single, (recipientRowId: 'r1', accept: true));
+        expect(cloud.cleanups.single.transferId, 't1');
+        expect(
+          find.textContaining('Kept existing "cool_mod.jar" in "Forge Main"'),
+          findsOneWidget,
+        );
+        expect(find.text('cool_mod.jar'), findsNothing);
+        expect(find.textContaining('Installed "cool_mod.jar"'), findsNothing);
+      },
+    );
+
+    testWidgets('Overwrite replaces the existing same-name file', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final newBytes = Uint8List.fromList(<int>[7, 7, 7, 7]);
+      cloud.inboxItems.add(_inboxItem());
+      cloud.downloads['t1/cool_mod.jar'] = newBytes;
+      final dir = _tempDir('conflict_overwrite');
+      final existingFile = File(
+        '${dir.path}${Platform.pathSeparator}cool_mod.jar',
+      );
+      existingFile.writeAsBytesSync(<int>[1, 1, 1]);
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Forge Main', folder: dir.path),
+      ]);
+
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+      await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+      await _settleIo(tester);
+      await tester.tap(find.byKey(const ValueKey('conflict-overwrite')));
+      await _settleIo(tester);
+
+      expect(existingFile.readAsBytesSync(), newBytes);
+      final files = dir
+          .listSync()
+          .whereType<File>()
+          .map((file) => file.uri.pathSegments.last)
+          .toList();
+      expect(files, ['cool_mod.jar']);
+      expect(cloud.responses.single, (recipientRowId: 'r1', accept: true));
+      expect(
+        find.textContaining('Installed "cool_mod.jar" into "Forge Main".'),
+        findsOneWidget,
+      );
+      expect(find.text('cool_mod.jar'), findsNothing);
+    });
+  });
+
+  group('Phase 4 batch and profile send', () {
+    testWidgets(
+      'multiple .jar files upload sequentially with Uploading n/total progress',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.groups.add(
+          const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 3,
+          ),
+        );
+        final gates = <String, Completer<void>>{
+          'a.jar': Completer<void>(),
+          'b.jar': Completer<void>(),
+          'c.jar': Completer<void>(),
+        };
+        cloud.sendModHook = (fileName) => gates[fileName]!.future;
+        final picked = <({String name, Uint8List bytes})>[
+          (name: 'a.jar', bytes: Uint8List.fromList(<int>[1])),
+          (name: 'b.jar', bytes: Uint8List.fromList(<int>[2, 2])),
+          (name: 'c.jar', bytes: Uint8List.fromList(<int>[3, 3, 3])),
+        ];
+
+        await _pumpSendForm(
+          tester,
+          cloud: cloud,
+          initialGroupId: 'g1',
+          pickFilesOverride: () async => picked,
+        );
+
+        await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+        await tester.pumpAndSettle();
+        expect(find.text('3 files selected'), findsOneWidget);
+        expect(find.byKey(const ValueKey('send-remove-file')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('send-remove-file-1')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const ValueKey('send-loader')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Fabric').last);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('send-mc-version')),
+          '1.20.1',
+        );
+
+        await tester.tap(find.byKey(const ValueKey('send-submit')));
+        await tester.pump();
+        await tester.pump();
+        expect(cloud.sentMods, hasLength(1));
+        expect(find.text('Uploading 1/3...'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const ValueKey('send-submit')))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<OutlinedButton>(
+                find.byKey(const ValueKey('send-pick-file')),
+              )
+              .onPressed,
+          isNull,
+        );
+
+        gates['a.jar']!.complete();
+        await tester.pump();
+        await tester.pump();
+        expect(cloud.sentMods, hasLength(2));
+        expect(find.text('Uploading 2/3...'), findsOneWidget);
+
+        gates['b.jar']!.complete();
+        await tester.pump();
+        await tester.pump();
+        expect(cloud.sentMods, hasLength(3));
+        expect(find.text('Uploading 3/3...'), findsOneWidget);
+
+        gates['c.jar']!.complete();
+        await tester.pumpAndSettle();
+
+        expect(cloud.sentMods.map((mod) => mod.fileName).toList(), [
+          'a.jar',
+          'b.jar',
+          'c.jar',
+        ]);
+        expect(cloud.sentMods.every((mod) => mod.loader == 'Fabric'), isTrue);
+        expect(
+          cloud.sentMods.every((mod) => mod.mcVersion == '1.20.1'),
+          isTrue,
+        );
+        expect(cloud.sentMods.every((mod) => mod.groupId == 'g1'), isTrue);
+        expect(find.text('Sent 3 mods to @bob, @carol.'), findsOneWidget);
+        expect(find.byKey(const ValueKey('send-progress')), findsNothing);
+        expect(find.byKey(const ValueKey('send-remove-file')), findsNothing);
+        expect(find.text('0 files selected'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'a local profile loads all enabled .jar mods and prefills loader/version',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.groups.add(
+          const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 3,
+          ),
+        );
+        final dir = _tempDir('profile_batch');
+        File(
+          '${dir.path}${Platform.pathSeparator}alpha.jar',
+        ).writeAsBytesSync(<int>[1, 2]);
+        File(
+          '${dir.path}${Platform.pathSeparator}beta.jar',
+        ).writeAsBytesSync(<int>[3, 4, 5]);
+        File(
+          '${dir.path}${Platform.pathSeparator}gamma.jar.disabled',
+        ).writeAsBytesSync(<int>[6]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+
+        await _pumpSendForm(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          initialGroupId: 'g1',
+        );
+
+        await tester.tap(find.byKey(const ValueKey('send-use-profile')));
+        await tester.pumpAndSettle();
+        expect(find.text('Send a local profile'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('send-profile-p1')));
+        await _settleIo(tester);
+
+        expect(find.text('2 files selected'), findsOneWidget);
+        expect(find.text('alpha.jar'), findsOneWidget);
+        expect(find.text('beta.jar'), findsOneWidget);
+        expect(find.text('gamma.jar.disabled'), findsNothing);
+        expect(
+          find.textContaining(
+            'Added 2 mods from "Main Forge". Skipped 1 disabled.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const ValueKey('send-mc-version')),
+              )
+              .controller
+              ?.text,
+          '1.20.1',
+        );
+        expect(
+          tester
+              .widget<DropdownButton<String>>(
+                find.byKey(const ValueKey('send-loader')),
+              )
+              .value,
+          'Forge',
+        );
+
+        await tester.tap(find.byKey(const ValueKey('send-submit')));
+        await _settleIo(tester);
+
+        expect(cloud.sentMods, hasLength(2));
+        expect(cloud.sentMods.map((mod) => mod.fileName).toList(), [
+          'alpha.jar',
+          'beta.jar',
+        ]);
+        expect(cloud.sentMods.first.bytes, <int>[1, 2]);
+        expect(cloud.sentMods.last.bytes, <int>[3, 4, 5]);
+        expect(cloud.sentMods.every((mod) => mod.loader == 'Forge'), isTrue);
+        expect(
+          cloud.sentMods.every((mod) => mod.mcVersion == '1.20.1'),
+          isTrue,
+        );
+        expect(cloud.sentMods.every((mod) => mod.groupId == 'g1'), isTrue);
+        expect(find.text('Sent 2 mods to @bob, @carol.'), findsOneWidget);
+      },
+    );
+
+    testWidgets('oversized files are rejected with a friendly snackbar', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.groups.add(
+        const GroupInfo(
+          id: 'g1',
+          name: 'Survival Crew',
+          inviteCode: 'AB2CD',
+          createdBy: 'u-alice',
+          memberCount: 3,
+        ),
+      );
+      await _pumpSendForm(
+        tester,
+        cloud: cloud,
+        initialGroupId: 'g1',
+        pickFileOverride: () async =>
+            (name: 'huge.jar', bytes: Uint8List(AppConfig.maxModFileBytes + 1)),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('The limit is 50 MB'), findsOneWidget);
+      expect(
+        find.text('Too large: each mod can be at most 50 MB.'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('send-remove-file')), findsNothing);
+      expect(find.text('0 files selected'), findsNothing);
+      expect(cloud.sentMods, isEmpty);
+    });
+  });
+
+  group('Phase 4 invite code UI', () {
+    GroupDetail ownerDetail() => GroupDetail(
+      group: const GroupInfo(
+        id: 'g1',
+        name: 'Survival Crew',
+        inviteCode: 'AB2CD',
+        createdBy: 'u-alice',
+        memberCount: 2,
+      ),
+      members: const <GroupMember>[
+        GroupMember(id: 'u-alice', username: 'alice'),
+        GroupMember(id: 'u-bob', username: 'bob'),
+      ],
+      transfers: const <GroupTransfer>[],
+    );
+
+    testWidgets('owner can copy and regenerate the invite code', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final detail = ownerDetail();
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+      await tester.tap(find.byKey(const ValueKey('group-g1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('copy-invite-code')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('regenerate-invite-code')),
+        findsOneWidget,
+      );
+      expect(find.text('AB2CD'), findsOneWidget);
+
+      // Cancel keeps the old code and does not call the server.
+      await tester.tap(find.byKey(const ValueKey('regenerate-invite-code')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('regenerate-invite-dialog')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('stops working immediately'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('regenerate-cancel')));
+      await tester.pumpAndSettle();
+      expect(cloud.regeneratedGroupIds, isEmpty);
+      expect(find.text('AB2CD'), findsOneWidget);
+
+      // Confirm rotates the code and updates the screen.
+      await tester.tap(find.byKey(const ValueKey('regenerate-invite-code')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('regenerate-confirm')));
+      await tester.pumpAndSettle();
+      expect(cloud.regeneratedGroupIds, ['g1']);
+      expect(find.text('RG001'), findsOneWidget);
+      expect(find.text('AB2CD'), findsNothing);
+      expect(find.text('Invite code changed to RG001.'), findsOneWidget);
+    });
+
+    testWidgets('non-owners see Copy but never Regenerate', (tester) async {
+      final cloud = FakeCloudService();
+      final detail = GroupDetail(
+        group: const GroupInfo(
+          id: 'g1',
+          name: 'Bobs Group',
+          inviteCode: 'BOB22',
+          createdBy: 'u-bob',
+          memberCount: 2,
+        ),
+        members: const <GroupMember>[
+          GroupMember(id: 'u-bob', username: 'bob'),
+          GroupMember(id: 'u-alice', username: 'alice'),
+        ],
+        transfers: const <GroupTransfer>[],
+      );
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+      await tester.tap(find.byKey(const ValueKey('group-g1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('copy-invite-code')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('regenerate-invite-code')),
+        findsNothing,
+      );
+      expect(find.text('Regenerate'), findsNothing);
+    });
+  });
+
+  group('Phase 4 profiles', () {
+    testWidgets('rename and delete from the list (mods folder untouched)', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final dir = _tempDir('profile_rename');
+      final keepFile = File('${dir.path}${Platform.pathSeparator}keep.jar');
+      keepFile.writeAsBytesSync(<int>[1, 2, 3]);
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Old Name', folder: dir.path),
+      ]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+
+      expect(find.text('Old Name'), findsOneWidget);
+
+      // Rename / Edit via the card menu.
+      await tester.tap(find.byKey(const ValueKey('profile-menu-p1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Rename / Edit'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit Profile'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('profile-name')),
+        'New Name',
+      );
+      await tester.tap(find.byKey(const ValueKey('profile-save')));
+      await tester.pumpAndSettle();
+      expect(store.profiles.single.name, 'New Name');
+      expect(find.text('New Name'), findsOneWidget);
+      expect(find.text('Profile updated.'), findsOneWidget);
+      await _finishSnackBar(tester);
+
+      // Delete asks for confirmation; Cancel keeps the profile.
+      await tester.tap(find.byKey(const ValueKey('profile-menu-p1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('delete-profile-dialog')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('never deleted'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('delete-profile-cancel')));
+      await tester.pumpAndSettle();
+      expect(store.profiles, hasLength(1));
+
+      // Confirm removes only the profile metadata.
+      await tester.tap(find.byKey(const ValueKey('profile-menu-p1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('delete-profile-confirm')));
+      await tester.pumpAndSettle();
+      expect(store.profiles, isEmpty);
+      expect(find.textContaining('No profiles yet.'), findsWidgets);
+      expect(keepFile.existsSync(), isTrue);
+      expect(keepFile.readAsBytesSync(), <int>[1, 2, 3]);
+      expect(
+        find.textContaining('mods folder was not changed'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'profile detail search/filter box and enable/disable toggle on disk',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final dir = _tempDir('profile_toggle');
+        final alpha = File('${dir.path}${Platform.pathSeparator}alpha.jar');
+        final beta = File(
+          '${dir.path}${Platform.pathSeparator}beta.jar.disabled',
+        );
+        final gamma = File('${dir.path}${Platform.pathSeparator}gamma.jar');
+        alpha.writeAsBytesSync(<int>[1]);
+        beta.writeAsBytesSync(<int>[2]);
+        gamma.writeAsBytesSync(<int>[3]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+
+        await tester.tap(find.byKey(const ValueKey('profile-p1')));
+        await tester.pumpAndSettle();
+        await _settleIo(tester);
+
+        expect(find.text('alpha.jar'), findsOneWidget);
+        expect(find.text('beta.jar.disabled'), findsOneWidget);
+        expect(find.text('gamma.jar'), findsOneWidget);
+
+        // Case-insensitive search narrows the list.
+        await tester.enterText(
+          find.byKey(const ValueKey('mods-search')),
+          'GAM',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('alpha.jar'), findsNothing);
+        expect(find.text('beta.jar.disabled'), findsNothing);
+        expect(find.text('gamma.jar'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('mods-search-clear')));
+        await tester.pumpAndSettle();
+        expect(find.text('alpha.jar'), findsOneWidget);
+        expect(find.text('beta.jar.disabled'), findsOneWidget);
+
+        // Enabled / Disabled filter chips.
+        await tester.tap(find.byKey(const ValueKey('mods-filter-enabled')));
+        await tester.pumpAndSettle();
+        expect(find.text('alpha.jar'), findsOneWidget);
+        expect(find.text('gamma.jar'), findsOneWidget);
+        expect(find.text('beta.jar.disabled'), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('mods-filter-disabled')));
+        await tester.pumpAndSettle();
+        expect(find.text('beta.jar.disabled'), findsOneWidget);
+        expect(find.text('alpha.jar'), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('mods-filter-all')));
+        await tester.pumpAndSettle();
+        expect(find.text('alpha.jar'), findsOneWidget);
+
+        // Enable the disabled beta mod: renamed .jar.disabled -> .jar on disk.
+        await tester.tap(
+          find.byKey(const ValueKey('toggle-beta.jar.disabled')),
+        );
+        await _settleIo(tester);
+        expect(
+          File('${dir.path}${Platform.pathSeparator}beta.jar').existsSync(),
+          isTrue,
+        );
+        expect(
+          File(
+            '${dir.path}${Platform.pathSeparator}beta.jar.disabled',
+          ).existsSync(),
+          isFalse,
+        );
+        expect(find.text('beta.jar'), findsOneWidget);
+        expect(find.text('beta.jar.disabled'), findsNothing);
+
+        // Disable alpha: renamed .jar -> .jar.disabled on disk.
+        await tester.tap(find.byKey(const ValueKey('toggle-alpha.jar')));
+        await _settleIo(tester);
+        expect(
+          File('${dir.path}${Platform.pathSeparator}alpha.jar').existsSync(),
+          isFalse,
+        );
+        expect(
+          File(
+            '${dir.path}${Platform.pathSeparator}alpha.jar.disabled',
+          ).existsSync(),
+          isTrue,
+        );
+        expect(find.text('alpha.jar.disabled'), findsOneWidget);
+        expect(find.text('alpha.jar'), findsNothing);
+
+        // The Disabled filter now matches both disabled files.
+        await tester.tap(find.byKey(const ValueKey('mods-filter-disabled')));
+        await tester.pumpAndSettle();
+        expect(find.text('alpha.jar.disabled'), findsOneWidget);
+        expect(find.text('beta.jar.disabled'), findsNothing);
+
+        // Deleting the profile from detail keeps every mod file on disk.
+        await tester.tap(find.byKey(const ValueKey('profile-more-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Delete profile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('delete-profile-confirm')));
+        await tester.pumpAndSettle();
+        expect(store.profiles, isEmpty);
+        expect(
+          File(
+            '${dir.path}${Platform.pathSeparator}alpha.jar.disabled',
+          ).existsSync(),
+          isTrue,
+        );
+        expect(
+          File('${dir.path}${Platform.pathSeparator}beta.jar').existsSync(),
+          isTrue,
+        );
+        expect(
+          find.textContaining('mods folder was not changed'),
+          findsOneWidget,
+        );
+      },
+    );
+  });
+
+  group('Phase 4 history', () {
+    testWidgets(
+      'history shows sent/received statuses and clears only old completed records',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final now = DateTime.now().toUtc();
+        final old = now.subtract(const Duration(days: 9));
+        final fresh = now.subtract(const Duration(days: 1));
+
+        TransferHistoryEntry received(
+          String transferId,
+          String rowId,
+          String fileName,
+          RecipientStatus status,
+          DateTime createdAt,
+        ) {
+          return TransferHistoryEntry(
+            transferId: transferId,
+            recipientRowId: rowId,
+            direction: TransferDirection.received,
+            fileName: fileName,
+            fileSize: 2048,
+            loader: 'Forge',
+            mcVersion: '1.20.1',
+            counterpartUsername: 'bob',
+            status: status,
+            createdAt: createdAt,
+          );
+        }
+
+        TransferHistoryEntry sent(
+          String transferId,
+          String fileName,
+          String recipient,
+          RecipientStatus status,
+        ) {
+          return TransferHistoryEntry(
+            transferId: transferId,
+            direction: TransferDirection.sent,
+            fileName: fileName,
+            fileSize: 2048,
+            loader: 'Forge',
+            mcVersion: '1.20.1',
+            counterpartUsername: recipient,
+            status: status,
+            groupName: 'Survival Crew',
+            createdAt: old,
+          );
+        }
+
+        cloud.historyEntries.addAll(<TransferHistoryEntry>[
+          received(
+            't-old-done',
+            'r-old-done',
+            'old_done.jar',
+            RecipientStatus.accepted,
+            old,
+          ),
+          received(
+            't-old-rejected',
+            'r-old-rejected',
+            'old_rejected.jar',
+            RecipientStatus.rejected,
+            old,
+          ),
+          received(
+            't-old-pending',
+            'r-old-pending',
+            'old_pending.jar',
+            RecipientStatus.pending,
+            old,
+          ),
+          sent(
+            't-sent-done',
+            'old_sent_done.jar',
+            'carol',
+            RecipientStatus.accepted,
+          ),
+          sent(
+            't-sent-done',
+            'old_sent_done.jar',
+            'dave',
+            RecipientStatus.rejected,
+          ),
+          sent(
+            't-sent-pending',
+            'old_sent_pending.jar',
+            'carol',
+            RecipientStatus.accepted,
+          ),
+          sent(
+            't-sent-pending',
+            'old_sent_pending.jar',
+            'dave',
+            RecipientStatus.pending,
+          ),
+          received(
+            't-fresh',
+            'r-fresh',
+            'fresh.jar',
+            RecipientStatus.accepted,
+            fresh,
+          ),
+        ]);
+
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+
+        await tester.tap(find.byKey(const ValueKey('open-history')));
+        await tester.pumpAndSettle();
+        expect(find.text('Transfer History'), findsOneWidget);
+        expect(cloud.fetchHistoryCalls, 1);
+        expect(find.text('old_done.jar'), findsOneWidget);
+        expect(find.text('old_rejected.jar'), findsOneWidget);
+        expect(find.text('old_pending.jar'), findsOneWidget);
+        expect(find.text('old_sent_done.jar'), findsNWidgets(2));
+        expect(find.text('old_sent_pending.jar'), findsNWidgets(2));
+        expect(find.text('fresh.jar'), findsOneWidget);
+        expect(find.text('Sent to @carol · Survival Crew'), findsNWidgets(2));
+        expect(find.text('Sent to @dave · Survival Crew'), findsNWidgets(2));
+        expect(find.text('Received from @bob'), findsNWidgets(4));
+        expect(find.text('Accepted'), findsNWidgets(4));
+        expect(find.text('Rejected'), findsNWidgets(2));
+        expect(find.text('Pending'), findsNWidgets(2));
+        expect(find.textContaining('2.0 KB'), findsNWidgets(8));
+
+        // Cancel leaves everything in place.
+        await tester.tap(find.byKey(const ValueKey('history-clear-old')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('history-clear-dialog')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('older than 7 days'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('history-clear-cancel')));
+        await tester.pumpAndSettle();
+        expect(cloud.clearOldHistoryCalls, 0);
+        expect(find.text('old_done.jar'), findsOneWidget);
+
+        // Confirm clears old accepted/rejected records only.
+        await tester.tap(find.byKey(const ValueKey('history-clear-old')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('history-clear-confirm')));
+        await tester.pumpAndSettle();
+
+        expect(cloud.clearOldHistoryCalls, 1);
+        expect(cloud.historyEntries, hasLength(4));
+        expect(find.text('Cleared 4 old history records.'), findsOneWidget);
+        expect(cloud.fetchHistoryCalls, greaterThanOrEqualTo(2));
+        expect(find.text('old_done.jar'), findsNothing);
+        expect(find.text('old_rejected.jar'), findsNothing);
+        expect(find.text('old_sent_done.jar'), findsNothing);
+        expect(find.text('old_pending.jar'), findsOneWidget);
+        expect(find.text('old_sent_pending.jar'), findsNWidgets(2));
+        expect(find.text('fresh.jar'), findsOneWidget);
+      },
+    );
   });
 }

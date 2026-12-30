@@ -13,6 +13,19 @@ import 'profile_store.dart';
 /// file picker.
 typedef FolderPicker = Future<String?> Function();
 
+/// What to do when a mod with the same file name already exists in the target
+/// profile's mods folder.
+enum ModConflictChoice {
+  /// Replace the existing file with the incoming mod.
+  overwrite,
+
+  /// Keep the existing file and answer the transfer without installing.
+  keepExisting,
+
+  /// Leave the transfer pending so it can be handled later.
+  cancel,
+}
+
 /// What happened after the user tried to answer an inbox item.
 enum InboxActionOutcome {
   /// The transfer was accepted/rejected and cleanup ran.
@@ -119,7 +132,8 @@ class InboxActions {
     }
   }
 
-  /// Check folder access -> download -> saveBytes -> respondToTransfer ->
+  /// Check folder access -> same-name conflict dialog -> download -> (delete
+  /// existing when overwriting) -> saveBytes -> respondToTransfer ->
   /// cleanupTransferIfDone. This is the one install path for both Inbox and
   /// the live popup.
   Future<InboxActionOutcome> _installInto(
@@ -151,8 +165,40 @@ class InboxActions {
         );
       }
 
+      final targetName = _safeFileName(item.fileName);
+      final existing = await _findExistingModFile(service, targetName);
+      var overwrite = false;
+      if (existing != null) {
+        if (!context.mounted) return InboxActionOutcome.cancelled;
+        final choice = await _showConflictDialog(
+          context,
+          item: item,
+          targetName: targetName,
+          existingName: existing.name,
+          profileName: profile.name,
+        );
+        if (choice == null || choice == ModConflictChoice.cancel) {
+          return InboxActionOutcome.cancelled;
+        }
+        if (choice == ModConflictChoice.keepExisting) {
+          return await _answerKeepingExisting(
+            item: item,
+            profileName: profile.name,
+            existingName: existing.name,
+          );
+        }
+        overwrite = true;
+      }
+
       final bytes = await cloud.downloadMod(item.storagePath);
-      final savedAs = await service.saveBytes(item.fileName, bytes);
+
+      if (overwrite) {
+        // Re-list right before replacing so the freshest SAF URI/path is
+        // deleted, then saveBytes writes the exact original name again.
+        final current = await _findExistingModFile(service, targetName);
+        if (current != null) await service.deleteFile(current);
+      }
+      final savedAs = await service.saveBytes(targetName, bytes);
 
       bool updated;
       try {
@@ -187,6 +233,108 @@ class InboxActions {
       _showMessage(friendlyCloudError(error), isError: true);
       return InboxActionOutcome.cancelled;
     }
+  }
+
+  /// Answers the transfer without installing when the user chose to keep the
+  /// existing same-name file.
+  Future<InboxActionOutcome> _answerKeepingExisting({
+    required InboxItem item,
+    required String profileName,
+    required String existingName,
+  }) async {
+    try {
+      final updated = await cloud.respondToTransfer(
+        recipientRowId: item.recipientRowId,
+        accept: true,
+      );
+      if (!updated) {
+        _showMessage(
+          'This mod was already answered on another device.',
+          isError: true,
+        );
+        return InboxActionOutcome.handledElsewhere;
+      }
+      var message =
+          'Kept existing "$existingName" in "$profileName"; the new copy was '
+          'not installed.';
+      final warning = await _cleanup(item);
+      if (warning != null) message = '$message $warning';
+      _showMessage(message);
+      return InboxActionOutcome.answered;
+    } catch (error) {
+      _showMessage(friendlyCloudError(error), isError: true);
+      return InboxActionOutcome.cancelled;
+    }
+  }
+
+  /// 3-way Material 3 dialog shown when the target profile already contains a
+  /// file with the incoming mod's name.
+  Future<ModConflictChoice?> _showConflictDialog(
+    BuildContext context, {
+    required InboxItem item,
+    required String targetName,
+    required String existingName,
+    required String profileName,
+  }) {
+    return showDialog<ModConflictChoice>(
+      context: context,
+      builder: (dialogContext) {
+        final colors = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          key: const ValueKey('overwrite-conflict-dialog'),
+          icon: Icon(Icons.warning_amber_rounded, color: colors.tertiary),
+          title: const Text('Mod already exists'),
+          content: Text(
+            '"$targetName" already exists in "$profileName"'
+            '${existingName != targetName ? ' as "$existingName"' : ''}.\n\n'
+            'Overwrite replaces the existing file with the incoming mod. '
+            'Keep Existing leaves your file untouched and skips this copy. '
+            'Cancel leaves the transfer pending.',
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('conflict-cancel'),
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(ModConflictChoice.cancel),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              key: const ValueKey('conflict-keep'),
+              onPressed: () => Navigator.of(
+                dialogContext,
+              ).pop(ModConflictChoice.keepExisting),
+              child: const Text('Keep Existing'),
+            ),
+            FilledButton(
+              key: const ValueKey('conflict-overwrite'),
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(ModConflictChoice.overwrite),
+              child: const Text('Overwrite'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<ModFile?> _findExistingModFile(
+    FolderService service,
+    String targetName,
+  ) async {
+    final wanted = targetName.toLowerCase();
+    final files = await service.listModFiles();
+    for (final file in files) {
+      if (file.name.toLowerCase() == wanted) return file;
+    }
+    return null;
+  }
+
+  String _safeFileName(String raw) {
+    final normalized = raw.replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    final base = (slash < 0 ? normalized : normalized.substring(slash + 1))
+        .trim();
+    return base.isEmpty ? 'mod.jar' : base;
   }
 
   /// 2+ matching profiles: let the user pick the destination.

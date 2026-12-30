@@ -1,35 +1,46 @@
-# ModSync — Phase 3
+# ModSync — Phase 4 (v1.1.0)
 
 A lightweight, cross-platform Flutter app (**Android + Windows, one codebase**)
 for sharing Minecraft mod `.jar` files with friends through Supabase. The UI is
 entirely in English, flat Material 3, with no blurs, custom animations or
 third-party state-management packages.
 
-Phase 3 adds polish, **Supabase Realtime** (live Inbox badge, live group lists
-and statuses), a **live incoming-mod popup**, owner-only **Delete Group**, a
-**smart auto-update checker** (`app_config` + per-ABI / Windows download URLs),
-a **custom app icon**, optional safe **R8/resource shrinking**, a non-destructive
-schema update (Realtime publication, update config seeds, cleanup function +
-guarded `pg_cron`), and a GitHub Actions release workflow for all three build
-targets.
+Phase 4 (v1.1.0+2) adds **release keystore signing** (env vars / `key.properties`
+/ CI secrets with debug fallback), **database hardening** (`users_profile` auth
+trigger, unique uppercase `invite_code` with nullable-safe backfill, secure
+`join_group_by_code` RPC), **upload + overwrite conflict handling** (50 MB limit
+with friendly messages and a 3-way Overwrite / Keep Existing / Cancel dialog),
+**batch and whole-profile send** with `Uploading 2/5...` progress, **invite code
+UI** (Copy + owner Regenerate, Join by Code), **profile tools**
+(rename/edit/delete metadata only, search/filter box, enable/disable toggle),
+a **Transfer History** screen with **Clear Old History**, and a README note on
+why true closed-app push needs a future FCM/Firebase phase.
+
+Earlier phases delivered Supabase Auth + tables + private Storage, profiles and
+the Phase 1 folder engine (SAF / Windows), Supabase Realtime (live Inbox badge,
+groups, group statuses), the live incoming-mod popup, owner-only Delete Group,
+the smart update checker, custom app icon, R8/resource shrinking and the GitHub
+Actions workflow that builds all three release artifacts.
 
 ## What the app does
 
 | Area | What the user gets |
 | --- | --- |
-| **Auth** | Sign Up with **Name** (3–20 chars: letters, digits, `_`), **4-digit PIN** and a **Server Invite Code**; Sign In with Name + PIN. `alice` maps to `alice@modsync.local` / `1234_modsync` in Supabase Auth. Sessions persist automatically across restarts. |
-| **Header** | Signed-in home shows `@username`, a **Check for updates** button and **Sign Out** (signing out keeps local profiles on the device). |
+| **Auth** | Sign Up with **Name** (3–20 chars: letters, digits, `_`), **4-digit PIN** and a **Server Invite Code**; Sign In with Name + PIN. `alice` maps to `alice@modsync.local` / `1234_modsync` in Supabase Auth. Sessions persist automatically across restarts. An `on_auth_user_created` trigger inserts the matching `public.users_profile` row automatically. |
+| **Header** | Signed-in home shows `@username`, a **Transfer History** button, a **Check for updates** button and **Sign Out** (signing out keeps local profiles on the device). |
 | **Update banner** | On startup (silent, offline-safe) and on demand, the app reads `app_config` (`latest_version`, `update_notes`, `update_url_*`) and compares versions numerically. If a newer version exists for this platform/ABI, a compact banner **`Update Available: vX.Y.Z`** appears at the top with **Details** (release notes + **Download Update** that opens the URL in the external browser) and **Dismiss**. |
 | **Responsive layout** | Android: bottom `NavigationBar` with **Profiles**, **Inbox**, **Groups**. Windows/desktop: left `NavigationRail` with **Profiles**, **Inbox**, **Groups**, **Send Mod**. The Inbox icon carries a pending-count badge that updates live. |
-| **Profiles** | Local profiles stored in `shared_preferences` as a JSON list: `id`, `name`, `loader` (`Forge` / `Fabric` / `NeoForge` / `Quilt`), `mcVersion`, `folderUriOrPath`. Profile detail lists `.jar` / `.jar.disabled` files, adds importable `.jar` files, toggles enable/disable and deletes — all through `FolderService` (SAF on Android, `dart:io` on Windows). |
+| **Profiles** | Local profiles stored in `shared_preferences` as a JSON list: `id`, `name`, `loader` (`Forge` / `Fabric` / `NeoForge` / `Quilt`), `mcVersion`, `folderUriOrPath`. Rename/Edit from the list card menu or the detail pencil, and Delete with confirmation from the list card menu or the detail overflow menu — deleting removes app metadata only and **never** touches the mods folder. Profile detail has a **search box + All/Enabled/Disabled filter chips**, lists `.jar` / `.jar.disabled` files, adds importable `.jar` files, toggles enable/disable (renames `.jar` ↔ `.jar.disabled`) and deletes — all through `FolderService` (SAF on Android, `dart:io` on Windows). |
 | **Inbox** | Pending `mod_recipients` rows joined in the app with `mod_transfers` and the sender's username. Each card shows the file, sender, loader, MC version, size and date, with **Accept** and **Reject**. Pull-to-refresh, tab-switch and app-resume catch-up refresh in addition to Realtime. |
+| **Overwrite conflict** | Before an Accept installs into the target profile, the app checks the profile's mods folder for a same-name file (case-insensitive, shared by Inbox and the live popup). When one exists, a Material 3 dialog offers **Overwrite** (replace with the incoming file), **Keep Existing** (keep your file and answer the transfer without installing) or **Cancel** (leave the transfer pending). |
 | **Live popup** | A new `pending` `mod_recipients` row for the signed-in user triggers a Material 3 dialog with sender `@username`, file name, size, `Loader` + MC Version and **Accept** / **Reject**. It reuses the exact same `InboxActions` install / profile-picker / create-profile / reject / cleanup logic as the Inbox. Popups are deduped and shown one at a time (never stacked); buttons disable while working; rows already answered on another device are handled gracefully and close the popup. |
 | **Accept / Install** | Matches local profiles by `loader` + `mc_version`. **1 match:** downloads from the private `mods` bucket and saves into that profile's folder. **0 matches:** *No profile for `<loader> <version>`* dialog with **Create & Install** (pick a folder, create profile named `<Loader> <mcVersion>`, install). **2+ matches:** picker dialog. After a successful install the recipient row is set to `accepted` with `responded_at`. |
 | **Reject** | Sets the recipient row to `rejected` with `responded_at`; nothing is downloaded. If the row was already answered elsewhere, the UI says so instead of overwriting it. |
 | **Auto-cleanup** | After every accept/reject: if no `mod_recipients` row for that `transfer_id` is still `pending`, the file is deleted from Storage (`storage_path`) and `mod_transfers.storage_deleted` is set to `true`. Cleanup failures are a non-fatal warning. A SQL backstop `cleanup_old_mods()` (optional `pg_cron`, every night at 03:15) removes leftovers older than 7 days. |
-| **Groups** | Create a group (5-character invite code, unambiguous alphabet), join by invite code, add an existing user by username. Group list and member/status lists refresh live via Realtime. Group detail shows the invite code (tap to copy), members, and every sent mod with each member's **Accepted** / **Rejected** / **Pending** status. |
+| **Groups** | Create a group (5-character uppercase invite code from the unambiguous alphabet), **Join by Code** (validates the 5-character code, calls the `join_group_by_code` RPC and refreshes the list), add an existing user by username. Group list and member/status lists refresh live via Realtime. Group detail shows the invite code with a **Copy** button and an owner-only **Regenerate** button (confirm dialog, rotates the code via a unique-code update), members, and every sent mod with each member's **Accepted** / **Rejected** / **Pending** status. |
 | **Delete Group** | Only the owner (`created_by == current user`) sees **Delete Group**. A confirmation explains that the group and its memberships are permanently deleted, and that shared mod history stays in the database but is no longer linked to any group (`on delete set null`). On confirm the group is deleted (memberships cascade), Realtime is detached first, the app pops back to Groups, refreshes and shows `Deleted group "<name>".`. |
-| **Send Mod** | `.jar` only, non-empty, max **50 MB** (checked before any upload). Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives it; never the sender) or a single **username**. Uploads to `mods/<transfer_id>/<file_name>`, inserts `mod_transfers` and one `pending` `mod_recipients` row per recipient. Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
+| **Send Mod** | `.jar` only, non-empty, max **50 MB per file** (checked when picking and again before upload; oversized files show a friendly snackbar + inline message and are never uploaded). Pick **multiple `.jar` files** at once (Android `pickFiles`, desktop multi-select, multi-file drag-and-drop) **or use a whole local Profile** (adds every enabled `.jar`, skips `.jar.disabled`, prefills loader + MC version). Files upload **sequentially** with `Uploading 2/5...` progress and disabled controls; failed files stay selected for retry and successful ones are removed. Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives each mod; never the sender) or a single **username**. Each file uploads to `mods/<transfer_id>/<file_name>` with its own `mod_transfers` + `pending` `mod_recipients` rows (the same rows as a single send). Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
+| **History** | AppBar history button opens **Transfer History**: recent sent and received transfers with **Accepted** / **Rejected** / **Pending** badges, sender/recipient (`Sent to @carol · Group` / `Received from @bob`), file name, size, date, loader and MC version. **Clear Old History** (with confirmation) removes only completed records older than 7 days for the current user: own answered `mod_recipients` rows (RLS-protected) and old sent transfers with no pending recipients (Storage object removed first). Pending transfers and anything newer stay. |
 
 > **Backend:** apply `supabase/schema.sql` in the Supabase SQL Editor. It is
 > **non-destructive and idempotent**: the drop-table block at the top stays
@@ -45,33 +56,36 @@ lib/
   theme.dart                 # Flat Material 3 light/dark themes
   models/
     mod_profile.dart         # ModProfile, loaders, versions, JSON encode/decode, matches()
-    cloud_models.dart        # InboxItem, GroupInfo, GroupMember, GroupTransfer, statuses
+    cloud_models.dart        # InboxItem, GroupInfo, GroupMember, GroupTransfer, statuses, TransferHistoryEntry
   services/
-    folder_service.dart      # Phase 1 engine (untouched in Phase 3): SAF vs dart:io
+    folder_service.dart      # Phase 1 engine (unchanged): SAF vs dart:io incl. toggleEnabled()
     profile_store.dart       # Local profiles (ChangeNotifier + shared_preferences)
-    cloud_service.dart       # Auth / tables / Storage / Realtime subscriptions / deleteGroup / app_config
+    cloud_service.dart       # Auth / tables / Storage / Realtime / history / regenerateInviteCode / app_config
     inbox_controller.dart    # Shared Inbox list + pending badge count (+ Realtime debounce refresh)
-    inbox_actions.dart       # Shared Accept/Reject install, create-profile, picker and cleanup logic
+    inbox_actions.dart       # Shared Accept/Reject install, conflict dialog, create-profile, picker, cleanup
     live_popup_queue.dart    # Dedupe (seen recipient row ids) + serial non-stacking popup queue
     realtime_events.dart     # Realtime event model + RealtimeSubscription handle
     update_service.dart      # package_info_plus / device_info_plus / url_launcher wrapper
   utils/
     app_update.dart          # Pure semver compare, URL validation, ABI selection, update resolution
+    history.dart             # Pure 7-day retention helpers (cutoff, sort, old completed entries)
+    ids.dart                 # UUID v4, invite code generation/normalization/validation
   screens/
     auth_screen.dart         # Sign In / Sign Up (invite code only on Sign Up)
-    home_shell.dart          # Header, nav, update banner/dialog, Inbox Realtime + live popup host
-    profiles_screen.dart     # Profile list, create / edit / delete
-    profile_detail_screen.dart  # Mod files for one profile
+    home_shell.dart          # Header (history, updates, sign out), nav, update banner, popup host
+    profiles_screen.dart     # Profile list, create / rename-edit / delete (metadata only)
+    profile_detail_screen.dart  # One profile: edit/delete + mod files panel
     inbox_screen.dart        # Pending mods, Accept / Reject (uses InboxActions)
-    groups_screen.dart       # Groups list, create, join by code, live refresh
-    group_detail_screen.dart # Invite code, members, sent mods, live refresh, Delete Group (owner)
-    send_mod_screen.dart     # Desktop Send Mod page (drag & drop)
+    groups_screen.dart       # Groups list, create, Join by Code, live refresh
+    group_detail_screen.dart # Invite code Copy/Regenerate, members, sent mods, Delete Group
+    history_screen.dart      # Transfer history + Clear Old History
+    send_mod_screen.dart     # Desktop Send Mod page (drag & drop, batch, profile)
   widgets/
     common.dart              # FolderStatusBadge, Tag, InlineMessage, EmptyState
-    mod_files_panel.dart     # Shared .jar list (refresh, toggle, delete, import)
-    profile_form_dialog.dart # Create / edit profile dialog
+    mod_files_panel.dart     # Shared .jar list (search/filter, refresh, toggle, delete, import)
+    profile_form_dialog.dart # Create / edit profile dialog + delete confirmation
     text_prompt_dialog.dart  # Generic single-field dialog (group name, code, username)
-    send_mod_form.dart       # Shared Send Mod form (file pick, loader, version, recipient)
+    send_mod_form.dart       # Shared Send Mod form (multi-file/profile, progress, recipient)
     send_mod_dialog.dart     # Mobile Send Mod dialog wrapper
     live_mod_popup_dialog.dart # Live incoming-mod popup (Accept / Reject via InboxActions)
 tools/
@@ -85,11 +99,12 @@ supabase/
   schema.sql                 # Non-destructive schema: tables, RLS, Realtime, cleanup, seeds
 test/
   folder_service_test.dart   # Phase 1 helpers + Windows file-system backend (17 tests)
-  models_and_utils_test.dart # IDs, auth identity, formatting, profiles, error mapping
-  app_test.dart              # Phase 2 + Phase 3 widget flows against an in-memory fake cloud
+  models_and_utils_test.dart # IDs/invite validation, auth identity, formatting, profiles, history helpers, errors
+  app_test.dart              # Phase 2-4 widget flows against an in-memory fake cloud
   app_update_test.dart       # Semver, ABI URL selection, resolveAppUpdate, popup queue
+  release_signing_test.dart  # Gradle signing/env fallback, .gitignore, CI JDK 21 + secrets, SQL hardening
 .github/
-  workflows/release.yml      # Builds + publishes the 3 release artifacts
+  workflows/release.yml      # Builds + publishes the 3 release artifacts (JDK 21, optional keystore secrets)
 android/, windows/           # Platform runners (app title/branding: ModSync)
 ```
 
@@ -103,7 +118,7 @@ android/, windows/           # Platform runners (app title/branding: ModSync)
 | [`file_selector`](https://pub.dev/packages/file_selector) | `^1.1.0` | Native Windows directory picker and `.jar` file picker. |
 | [`shared_preferences`](https://pub.dev/packages/shared_preferences) | `^2.5.6` | Local profiles JSON list. |
 | [`path`](https://pub.dev/packages/path) | `^1.9.1` | Cross-platform path helpers. |
-| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.0.0+1`) for the update checker. |
+| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.1.0+2`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
 | [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL with `LaunchMode.externalApplication`. |
 | [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
@@ -154,10 +169,41 @@ The client credentials live in `lib/config.dart`: the project URL
 1. **Run `supabase/schema.sql`** in the Supabase Dashboard → **SQL Editor**
    (or `psql "<connection string>" -f supabase/schema.sql`). It is safe to
    re-run: tables, RLS, helper functions, the private `mods` bucket (50 MB) and
-   its policies are created only when missing.
-2. **Phase 3 additions included in the script** (also safe to re-run):
+   its policies are created/updated only when needed. The public user table is
+   `public.users_profile` (never a separate `profiles` table).
+2. **Phase 4 additions included in the script** (idempotent, non-destructive):
+   - `on_auth_user_created` trigger (`public.handle_new_user()`) on
+     `auth.users`: on every new auth user it inserts into
+     `public.users_profile (id, username)` with
+     `split_part(new.email, '@', 1)` and `on conflict (id) do nothing` (plus a
+     one-time `on conflict do nothing` backfill for older auth users). The app's
+     sign-up step treats a duplicate on its own id as success, so sign-up works
+     whether the trigger or the app inserts first.
+   - `groups.invite_code`: added with `add column if not exists invite_code text`
+     (safe when the column is missing), null-safe backfill of short uppercase
+     5-character codes for every existing group, unique constraint
+     `groups_invite_code_key`, and a `BEFORE INSERT` trigger
+     (`groups_set_invite_code`) that auto-generates a code when omitted and
+     upper-cases supplied codes. `generate_group_invite_code()` uses the same
+     unambiguous alphabet as the app.
+   - `join_group_by_code(p_code text)`: `SECURITY DEFINER` RPC that trims /
+     upper-cases the code, returns `null` for empty/unknown codes (never reveals
+     which codes exist), inserts `group_members` with
+     `on conflict do nothing`, and is executable only by `authenticated` (the
+     `groups` RLS still hides invite codes from non-members).
+   - `mod_recipients_delete_own_history` RLS policy + `delete` privilege on
+     `mod_recipients`, limited to `recipient_id = auth.uid() and status <>
+     'pending'`, which powers **Clear Old History** for received rows. Sent
+     history uses the existing owner-only `mod_transfers` delete policy.
+   - Commented operating notes in the script for **rotating
+     `app_config.invite_code`** and **setting the Storage bucket file size
+     limit** (the bucket upsert re-applies `file_size_limit = 52428800` = 50 MB
+     on every run; Dashboard → Storage → mods → Settings also works).
+   - Seeds `latest_version = 1.1.0` and Phase 4 notes for fresh databases only
+     (`on conflict (key) do nothing` keeps existing values).
+3. **Phase 3 additions still included** (also safe to re-run):
    - Seeds `app_config` keys (only if missing):
-     `latest_version = 1.0.0`, `update_notes = Initial release.`,
+     `latest_version`, `update_notes`,
      `update_url_android_arm64`,
      `update_url_android_armv7`,
      `update_url_windows` pointing at
@@ -179,7 +225,7 @@ The client credentials live in `lib/config.dart`: the project URL
      schedules `modsync-cleanup-old-mods` at `15 3 * * *`; otherwise raises a
      notice and never fails. Enable cron in the dashboard (Database →
      Extensions → `pg_cron`) and re-run the script to activate it.
-3. **Verify Realtime is active** in the SQL Editor:
+4. **Verify Realtime is active** in the SQL Editor:
    ```sql
    select schemaname, tablename
    from pg_publication_tables
@@ -188,11 +234,22 @@ The client credentials live in `lib/config.dart`: the project URL
    -- expect: group_members, groups, mod_recipients, mod_transfers
    ```
    Also check Database → Replication/Realtime shows these tables enabled.
-4. **Change the server invite code** (recommended):
+5. **Rotate the server sign-up invite code** (recommended; the seeded value is
+   `MODSYNC`):
    ```sql
-   update public.app_config set value = 'YOUR-SECRET-CODE' where key = 'invite_code';
+   update public.app_config set value = 'YOUR-NEW-SECRET-CODE' where key = 'invite_code';
    ```
-5. **Publishing an update:** push a `v1.1.0` tag (the release workflow builds
+   Existing accounts keep signing in; only new Sign Ups compare against this
+   row. Rotate it again whenever it leaks or after a batch of sign-ups. Group
+   invite codes are separate (`groups.invite_code`, rotated from the group
+   detail screen by the owner via **Regenerate**).
+6. **Storage bucket file size limit:** the script sets the private `mods` bucket
+   to `file_size_limit = 52428800` (50 MB) on every run. To change or re-apply
+   it manually: Dashboard → Storage → mods → Settings, or
+   `update storage.buckets set file_size_limit = 52428800 where id = 'mods';`.
+   The app also rejects files over `AppConfig.maxModFileBytes` (50 MB) before
+   uploading.
+7. **Publishing an update:** push a `v1.1.0` tag (the release workflow builds
    the 3 artifacts and publishes them), then in SQL:
    ```sql
    insert into public.app_config (key, value) values
@@ -205,9 +262,9 @@ The client credentials live in `lib/config.dart`: the project URL
    ```
    Users on older builds see `Update Available: v1.1.0` on next launch. Bump
    `version:` in `pubspec.yaml` too.
-6. **Email provider:** synthetic addresses look like `name@modsync.local` and
+8. **Email provider:** synthetic addresses look like `name@modsync.local` and
    cannot receive mail, so **Confirm email** must be off. Keep Email enabled.
-7. **Probe user:** a throwaway auth user (`modsync_probe_a1@modsync.local`,
+9. **Probe user:** a throwaway auth user (`modsync_probe_a1@modsync.local`,
    PIN `0000`) was created while checking the backend earlier. It owns no app
    data and can be deleted under Authentication → Users.
 
@@ -216,8 +273,8 @@ The client credentials live in `lib/config.dart`: the project URL
 | Table | Columns |
 | --- | --- |
 | `app_config` | `key` (PK), `value`, `created_at` — `invite_code` + update checker keys |
-| `users_profile` | `id` (PK, = `auth.uid()`), `username` (unique, case-insensitive), `created_at` |
-| `groups` | `id`, `name`, `invite_code` (unique 5 chars), `created_by` (`on delete set null` references), `created_at` |
+| `users_profile` | `id` (PK, = `auth.uid()`), `username` (unique, case-insensitive), `created_at` — auto-filled by the `on_auth_user_created` trigger |
+| `groups` | `id`, `name`, `invite_code` (unique, uppercase, auto-generated 5 chars), `created_by` (`on delete cascade` references), `created_at` |
 | `group_members` | `group_id` (`on delete cascade`), `user_id`, `created_at`, PK `(group_id, user_id)` |
 | `mod_transfers` | `id`, `sender_id`, `group_id` (nullable, `on delete set null`), `file_name`, `file_size`, `loader`, `mc_version`, `storage_path`, `storage_deleted` (default `false`), `created_at` |
 | `mod_recipients` | `id`, `transfer_id` (`on delete cascade`), `recipient_id`, `status` (`pending` / `accepted` / `rejected`), `responded_at`, `created_at`, unique `(transfer_id, recipient_id)` |
@@ -228,16 +285,25 @@ The client credentials live in `lib/config.dart`: the project URL
   `authenticated`. `users_profile` is readable by signed-in users and writable
   only for the own row. `groups` are visible only to members/owner.
 - `SECURITY DEFINER` helpers (`is_group_member`, `is_group_owner`,
-  `is_transfer_sender`, `can_view_transfer`, `join_group_by_code`) keep
-  policies non-recursive. `join_group_by_code(text)` is the only way the app
-  joins a group.
+  `is_transfer_sender`, `can_view_transfer`, `join_group_by_code`,
+  `handle_new_user`, `cleanup_old_mods`) keep policies non-recursive or run
+  privileged maintenance. `join_group_by_code(text)` is the only way the app
+  joins a group; it is revoked from `public`/`anon` and granted to
+  `authenticated`.
+- `handle_new_user()` (bound to `on_auth_user_created` on `auth.users`) is
+  `SECURITY DEFINER` with `set search_path = public` and inserts the matching
+  `users_profile` row with `on conflict (id) do nothing`; execute is revoked
+  from `public`/`anon`/`authenticated`.
 - `mod_transfers` / `mod_recipients` are visible only to transfer participants
   (sender, recipients, or the destination group's members). Only the sender
   creates recipient rows; recipients update only `status` + `responded_at` on
   their own pending row; participants flip `storage_deleted` and delete the
-  Storage object for cleanup.
-- Only `groups.created_by` can delete a group (RLS delete policy); the app
-  hides the button from everyone else.
+  Storage object for cleanup. Recipients may delete only their own **answered**
+  `mod_recipients` rows (`mod_recipients_delete_own_history`), which powers
+  Clear Old History; pending rows can never be deleted that way.
+- Only `groups.created_by` can update (including regenerating `invite_code`) or
+  delete a group (RLS policies); the app hides Regenerate/Delete Group from
+  everyone else.
 - Storage bucket `mods` is **private**; object keys are
   `<transfer_id>/<file_name>`. Upload requires a session; read/delete require
   being a participant of the owning transfer.
@@ -295,9 +361,11 @@ The client credentials live in `lib/config.dart`: the project URL
 - `Name` → normalized lowercase; `PIN` → 4 digits. Email = `<name>@modsync.local`,
   password = `<pin>_modsync` (`lib/utils/auth_identity.dart`).
 - Sign Up: read `app_config` (`invite_code`) and compare → `auth.signUp` →
-  `auth.signInWithPassword` if needed → insert `users_profile`. Duplicate names
-  show *"That name is already taken"*. A failed profile insert signs the fresh
-  session out again.
+  `auth.signInWithPassword` if needed → insert `users_profile`. The
+  `on_auth_user_created` trigger normally creates that row first from the auth
+  email, so a `23505` duplicate on the user's **own id/name** is treated as
+  success instead of a taken name. Duplicate names show *"That name is already
+  taken"*. Any other failed profile insert signs the fresh session out again.
 - `supabase_flutter` persists the session; Sign Out clears it even when offline
   and cancels all Realtime channels.
 
@@ -309,10 +377,18 @@ The client credentials live in `lib/config.dart`: the project URL
    Install** → folder picker → profile named `<Loader> <mcVersion>` is created
    → install continues. **1 match** → install directly. **2+** → profile picker.
 3. Install checks folder access (`FolderService.fixed(folder).checkAccess()`),
-   downloads the bytes from `mods`, saves them via `saveBytes` (auto-renames
-   clashes), then sets the recipient row to `accepted` + `responded_at` with a
-   pending guard. If the server write reports the row already answered, the
-   outcome is "handled elsewhere" (saved copy reported, no overwrite).
+   then lists the folder for a same-name file (case-insensitive). If one
+   exists, a Material 3 dialog offers **Overwrite / Keep Existing / Cancel**:
+   - **Overwrite**: downloads the bytes, deletes the existing file (re-listing
+     right before the delete) and saves the incoming file under the original
+     name (no ` (1)` suffix).
+   - **Keep Existing**: leaves the existing file untouched, does not download,
+     answers the transfer as `accepted` and runs cleanup.
+   - **Cancel**: nothing is changed and the transfer stays `pending`.
+   With no conflict, the bytes are downloaded from `mods` and saved via
+   `saveBytes`; then the recipient row is set to `accepted` + `responded_at`
+   with a pending guard. If the server write reports the row already answered,
+   the outcome is "handled elsewhere" (saved copy reported, no overwrite).
 4. Cleanup reads the recipient rows; if none is `pending`, it removes the
    Storage object and sets `storage_deleted = true`. Only the final recipient
    triggers this; a cleanup failure is appended to the snackbar and never
@@ -323,7 +399,17 @@ The client credentials live in `lib/config.dart`: the project URL
 - Creating a group generates a 5-char code from an unambiguous alphabet (no
   `0/O/1/I`), retries on collision, and adds the creator as first member
   (deleting the group again if that insert fails).
-- Joining uses `rpc('join_group_by_code', p_code: ...)`.
+- Joining: **Join by Code** validates the trimmed/upper-cased code with
+  `inviteCodeValidationMessage` (required, exactly 5 characters), then calls
+  `rpc('join_group_by_code', p_code: ...)`; inline errors keep the dialog open,
+  a successful join shows `Joined "<name>".` and refreshes the list.
+- **Invite code UI**: group detail always shows the code with a **Copy** button
+  (clipboard + `Invite code XXXXX copied.`). Owners additionally see
+  **Regenerate**: a confirmation explains the old code stops working
+  immediately, then `CloudService.regenerateInviteCode` updates `groups` with a
+  fresh generated code (retrying on `23505` collisions) filtered by id + owner,
+  updates the header immediately and shows `Invite code changed to XXXXX.`.
+  Non-owners never see Regenerate.
 - **Delete Group** is shown only when `created_by == currentUser.id`. The
   confirmation explains that the group, its memberships and invites are
   permanently removed, while shared mod history (`mod_transfers`) stays in the
@@ -331,12 +417,68 @@ The client credentials live in `lib/config.dart`: the project URL
   screen detaches Realtime first, deletes the group, pops back to Groups with
   the deleted name, the list refreshes and shows `Deleted group "<name>".`.
   Failures re-subscribe and show `Could not delete group: …`.
-- Send Mod validates `.jar`, non-empty, ≤ 50 MB (form and `CloudService`),
-  resolves recipients (group members minus sender, or one username; self-send
-  rejected), uploads to `mods/<transfer_id>/<file_name>`, inserts the transfer
-  and pending rows. On a DB insert failure the uploaded object and transfer row
-  are removed again. On Windows the form is the Send Mod rail tab; on Android
-  it is a dialog (also opened from Group Detail).
+- Send Mod validates `.jar`, non-empty, ≤ 50 MB **per file** both when adding
+  files (inline message + `Too large: each mod can be at most 50 MB.` snackbar,
+  nothing added) and again after reading the bytes before upload. It resolves
+  recipients (group members minus sender, or one username; self-send rejected),
+  uploads to `mods/<transfer_id>/<file_name>`, inserts the transfer and pending
+  rows. On a DB insert failure the uploaded object and transfer row are removed
+  again. On Windows the form is the Send Mod rail tab; on Android it is a
+  dialog (also opened from Group Detail).
+- **Batch / profile send**: choose several `.jar` files at once
+  (`Saf.pickFiles` on Android, `openFiles` on desktop, multi-file drag & drop)
+  or pick **Use Profile** to load every enabled `.jar` of a local profile
+  (`.jar.disabled` files are skipped, loader + MC version are prefilled, folder
+  access is checked with `FolderService.fixed`). Each file uploads sequentially
+  through the normal `sendMod` path, so every file gets its own clean
+  `mod_transfers` + `mod_recipients` rows; the UI shows `Uploading 2/5...` with
+  the current file name, a linear progress bar and disabled pick/remove/input
+  controls. Successful files are removed from the selection, failed ones stay
+  with their error inline, and the snackbar summarizes the batch
+  (`Sent 3 mods to …`).
+
+### Profiles, mod files and history (Phase 4)
+
+- **Profiles**: create/edit uses `ProfileFormDialog` (name, loader, MC version,
+  mods folder). Both the profile list card menu (**Rename / Edit**, **Delete**)
+  and the detail screen (pencil + overflow **Delete profile**) share
+  `confirmDeleteProfile`, whose copy explains that only ModSync metadata is
+  removed and the mods folder is never touched. Deleting calls
+  `ProfileStore.remove` only.
+- **Mod files search/filter**: `ModFilesPanel` adds a search field (case-
+  insensitive substring on the file name, with a clear button) and
+  All / Enabled / Disabled filter chips; the header tag shows `visible/total`
+  while filtering. Toggling Enabled/Disabled still uses
+  `FolderService.toggleEnabled`, which renames `.jar` ↔ `.jar.disabled` through
+  SAF on Android and `dart:io` `File.rename` on Windows (refusing to overwrite).
+- **Transfer History**: AppBar history button → `HistoryScreen`, which loads
+  `CloudService.fetchTransferHistory()` (my `mod_recipients` rows joined in
+  Dart with `mod_transfers` + sender usernames; my `mod_transfers` joined with
+  their recipients + recipient usernames + optional group name, one entry per
+  recipient, sorted newest first, max 60). Cards show Sent to / Received from,
+  group name when present, file name, size, date, loader, MC version and an
+  Accepted / Rejected / Pending badge.
+- **Clear Old History**: confirmation → `CloudService.clearOldHistory()`
+  (default 7 days, `historyRetention` in `lib/utils/history.dart`):
+  1. Received: selects my `mod_recipients` rows with `status <> 'pending'` and
+     `created_at < cutoff`, then deletes them in batches of 100 by id (RLS
+     policy `mod_recipients_delete_own_history` enforces own + answered).
+  2. Sent: selects my old `mod_transfers`, checks their recipient rows
+     server-side, skips any transfer that still has a pending row, otherwise
+     removes the Storage object first (so the delete policy still sees the
+     transfer) and deletes the transfer row (cascading its answered
+     recipient rows). If Storage removal fails the row is left for the
+     `cleanup_old_mods` backstop.
+  Partial failures remove what they can and only throw when nothing was cleared
+  and an error occurred. Pure helpers (`historyCutoff`, `isHistoryOlderThan`,
+  `sortHistoryNewestFirst`, `oldHistoryEntries`) are unit-tested.
+- **Background notifications (not included):** ModSync has **no
+  Firebase/FCM** integration. Live popups and the Inbox badge come from
+  Supabase Realtime and only work while the app process is running with a
+  connection (Android may drop the socket in the background and catches up on
+  resume). True closed-app push notifications require a future phase adding
+  Firebase Cloud Messaging (or another push provider) plus a server-side send
+  trigger/Edge Function; they are intentionally out of scope for v1.1.0.
 
 ## Phase 1 folder engine (kept and reused)
 
@@ -356,9 +498,9 @@ The client credentials live in `lib/config.dart`: the project URL
 
 ## Build and run
 
-Prerequisites: Flutter 3.50+ (Dart 3.14+), Android SDK with API 36 and JDK 17
-for Android, and — for Windows — Visual Studio 2022 with **Desktop development
-with C++**.
+Prerequisites: Flutter 3.50+ (Dart 3.14+), Android SDK with API 36 and JDK 17+
+for local Android builds, and — for Windows — Visual Studio 2022 with **Desktop
+development with C++**. CI builds Android with **JDK 21**.
 
 Android toolchain (kept in sync with Flutter's app template):
 
@@ -367,7 +509,8 @@ Android toolchain (kept in sync with Flutter's app template):
 | Gradle | 9.5.0 (`-all` distribution) | `android/gradle/wrapper/gradle-wrapper.properties` |
 | Android Gradle Plugin | 9.3.1 | `android/settings.gradle.kts` |
 | Kotlin (KGP) | 2.4.20 | `android/settings.gradle.kts` |
-| Java / `jvmTarget` | 17 | `android/app/build.gradle.kts` |
+| Java / `jvmTarget` (local compile) | 17 | `android/app/build.gradle.kts` |
+| JDK (GitHub Actions) | 21 (Temurin) | `.github/workflows/release.yml` (`actions/setup-java@v6`) |
 
 `android/gradle.properties` keeps `android.newDsl=false` and
 `android.builtInKotlin=false` (the same flags Flutter 3.50 writes into new
@@ -407,8 +550,33 @@ Notes:
   `shared_preferences`, `file_selector`, `desktop_drop`, plus harmless keep
   rules for Supabase/Gson/OkHttp). The Dart code (including Supabase) is
   AOT-compiled by Flutter and unaffected by R8.
-- The release APK is currently signed with the debug key so it installs
-  directly; configure a real signing keystore before distributing.
+- **Release signing:** `android/app/build.gradle.kts` builds a `release`
+  signing config from four values, read from environment variables first and
+  then from `android/key.properties` (never committed; `*.jks`, `*.keystore` and
+  `android/key.properties` are in `.gitignore`):
+
+  | Env var | `key.properties` key |
+  | --- | --- |
+  | `ANDROID_KEYSTORE_PATH` | `storeFile` (absolute, or relative to `android/app`) |
+  | `ANDROID_KEYSTORE_PASSWORD` | `storePassword` |
+  | `ANDROID_KEY_ALIAS` | `keyAlias` |
+  | `ANDROID_KEY_PASSWORD` | `keyPassword` |
+
+  If none of the four values are present the release build falls back to the
+  **debug** signing config, so local `flutter run --release` / `flutter build`
+  keep working out of the box. If only some are set, Gradle fails fast with
+  `Incomplete Android release signing configuration` instead of silently
+  shipping a debug-signed APK. To sign locally, create `android/key.properties`
+  (or set the env vars) and run the same build command. To sign in CI, add
+  these repository secrets: `ANDROID_KEYSTORE_BASE64` (base64 of the `.jks`,
+  e.g. `base64 -w0 upload-keystore.jks`), `ANDROID_KEYSTORE_PASSWORD`,
+  `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. The Android job decodes the
+  keystore to `$RUNNER_TEMP/modsync-release.jks`, exports the four `ANDROID_*`
+  variables via `$GITHUB_ENV` and builds; without `ANDROID_KEYSTORE_BASE64` it
+  logs a notice and falls back to debug signing.
+- `flutter build apk`/`flutter build windows` are intentionally not run locally
+  during development on this machine; GitHub Actions produces all three release
+  artifacts.
 - The Windows release folder (`build\windows\x64\runner\Release\`) must be
   shipped as a whole (`modsync.exe` + DLLs + `data\`).
 - If `flutter build windows` fails with *"Unable to find suitable Visual
@@ -422,22 +590,35 @@ Notes:
   them with `actions/download-artifact@v8` and publishes all three files to the
   GitHub Release with `softprops/action-gh-release@v3`
   (`permissions: contents: write`). Actions use the Node 24 generations
-  (`actions/checkout@v7`, `actions/setup-java@v6`). These asset names match the
-  seeded `app_config` URLs. The Android command is a plain
+  (`actions/checkout@v7`, `actions/setup-java@v6`, JDK **21**). These asset
+  names match the seeded `app_config` URLs. The Android job decodes
+  `secrets.ANDROID_KEYSTORE_BASE64` for release signing (debug fallback when the
+  secret is absent). The Android command is a plain
   `flutter build apk --release --split-per-abi` — Flutter 3.50 enforces its own
   minimum Gradle/AGP/Kotlin versions, so no validation-bypass flag is passed.
 
 ## Tests
 
-`flutter test` runs 81 tests without touching Supabase, the network or real
+`flutter test` runs 101 tests without touching Supabase, the network or real
 plugins:
 
 - `test/folder_service_test.dart` — Phase 1 helpers, test-JAR builder and the
   Windows file-system backend against a temp directory.
-- `test/models_and_utils_test.dart` — UUID v4 + invite-code helpers, auth
-  identity mapping/validation, formatting, `ModProfile` JSON round-trip /
-  matching / tolerant decoding, `ProfileStore` persistence, and
-  `friendlyCloudError` mappings.
+- `test/models_and_utils_test.dart` — UUID v4 + invite-code helpers **including
+  `inviteCodeValidationMessage`**, auth identity mapping/validation,
+  formatting, `ModProfile` JSON round-trip / matching / tolerant decoding,
+  `ProfileStore` persistence, `friendlyCloudError` mappings, and Phase 4
+  history helpers (`historyCutoff`, `isHistoryOlderThan`,
+  `sortHistoryNewestFirst`, `oldHistoryEntries` filtering of pending/fresh/
+  pending-transfer rows).
+- `test/release_signing_test.dart` — static checks that Gradle reads all four
+  `ANDROID_*` env vars or `android/key.properties`, creates a release signing
+  config with debug fallback and fail-fast on partial config, keeps R8/resource
+  shrinking + proguard, `.gitignore` ignores keystores/`key.properties`, CI uses
+  JDK 21 + decodes `ANDROID_KEYSTORE_BASE64` + exports env vars and keeps all
+  three artifacts/publishing, pubspec is `1.1.0+2`, and `supabase/schema.sql`
+  has the `users_profile` trigger, invite-code backfill/constraint/RPC and
+  history delete policy.
 - `test/app_update_test.dart` — semver parsing/comparison (`1.0.1 > 1.0.0`,
   `1.10.0 > 1.2.0`, `v` prefix, `+build`, malformed input), update URL
   validation, ABI selection (arm64 preferred, armv7 fallback, unknown → arm64,
@@ -452,11 +633,20 @@ plugins:
   and Group Detail live refresh + quiet Realtime errors, owner-only Delete
   Group confirm/cancel/failure/unsubscribe, sign-out channel cleanup, update
   banner/dialog/download on Windows and Android, silent startup failure,
-  manual check messages, and launch failure.
+  manual check messages, and launch failure. Phase 4 flows: overwrite conflict
+  Cancel / Keep Existing / Overwrite with real temp files, multi-file batch send
+  with `Uploading n/total...` gates and disabled controls, whole-profile batch
+  (enabled only, loader/version prefilled), oversized-file snackbar, invite code
+  owner Regenerate confirm/cancel + non-owner restriction, profile rename/delete
+  (metadata only, real files kept), mod files search/filter + enable/disable
+  toggle on disk + delete from detail, and Transfer History badges + Clear Old
+  History removing only old completed records.
 
 Not covered by automated tests (needs a real device / backend): SAF folder
-pick on Android, drag-and-drop events on Windows, live Supabase Realtime over
-WebSocket, and the update download browser launch.
+pick / `pickFiles` on Android, drag-and-drop events on Windows, live Supabase
+Realtime over WebSocket, the update download browser launch, real GitHub
+Actions keystore decoding, and running `supabase/schema.sql` against the live
+database.
 
 ## Troubleshooting
 
@@ -474,6 +664,12 @@ WebSocket, and the update download browser launch.
 | Windows build: *"Unable to find suitable Visual Studio toolchain"* | Install VS 2022 (or Build Tools) with **Desktop development with C++**, or use the release workflow. |
 | Android picker will not select `Android/data/…` | Android 11+ SAF restriction; pick `Download/Mods`, `Android/media/…`, etc. |
 | `pumpAndSettle timed out` in a new widget test | Real `dart:io` work inside the fake-async test clock needs `tester.runAsync` (see `_settleIo` in `test/app_test.dart`). |
+| `Incomplete Android release signing configuration` | Set all four `ANDROID_*` env vars (or all four `key.properties` keys), or unset them all to use the debug fallback. |
+| `Release keystore not found at …` | Fix `ANDROID_KEYSTORE_PATH` / `storeFile`; relative paths resolve against `android/app`. |
+| **Regenerate** missing on a group | Only the group owner (`created_by`) can rotate the invite code. |
+| Clear Old History says nothing was cleared | Only completed (accepted/rejected) records older than 7 days qualify; pending transfers and newer records stay. |
+| Group join says *"No group found with invite code …"* | Codes are 5 characters, trimmed + upper-cased; the invite code may have been regenerated by the owner. |
+| No notification when the app is closed | Expected: only Supabase Realtime while the app runs. Closed-app push needs a future FCM/Firebase phase. |
 
 ## Out of scope
 
@@ -482,4 +678,9 @@ WebSocket, and the update download browser launch.
 - Recursive folder browsing, mod metadata parsing, version dependency checks.
 - In-app APK download/install (updates open the download URL in the browser).
 - Syncing local profiles between devices; profiles stay in `shared_preferences`.
-- Real file transfer progress indicators or resumable uploads (50 MB cap).
+- True background / closed-app push notifications: no Firebase or FCM is
+  integrated in v1.1.0. Realtime popups only work while the app is running;
+  closed-app notifications require a future Firebase Cloud Messaging (FCM)
+  phase with a server-side push sender.
+- Real byte-level upload progress or resumable uploads (the batch UI reports
+  `Uploading n/total...` per file, and each file is capped at 50 MB).

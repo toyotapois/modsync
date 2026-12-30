@@ -42,6 +42,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   bool _addingMember = false;
   bool _startingSend = false;
   bool _deletingGroup = false;
+  bool _regeneratingCode = false;
   String? _error;
 
   RealtimeSubscription? _realtimeSub;
@@ -227,6 +228,64 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   Future<void> _copyInviteCode(String code) async {
     await Clipboard.setData(ClipboardData(text: code));
     _showSnack('Invite code $code copied.');
+  }
+
+  Future<void> _confirmRegenerateInviteCode(GroupInfo group) async {
+    if (_regeneratingCode || _deletingGroup) return;
+    if (!group.isOwner(widget.cloud.userId)) return;
+    final colors = Theme.of(context).colorScheme;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          key: const ValueKey('regenerate-invite-dialog'),
+          icon: Icon(Icons.autorenew, color: colors.primary),
+          title: const Text('Regenerate invite code?'),
+          content: Text(
+            'The current code ${group.inviteCode} stops working immediately.\n\n'
+            'Anyone who has not joined yet will need the new code. Existing '
+            'members stay in the group.',
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('regenerate-cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const ValueKey('regenerate-confirm'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Regenerate'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _regeneratingCode = true);
+    try {
+      final updated = await widget.cloud.regenerateInviteCode(widget.groupId);
+      if (!mounted) return;
+      final current = _detail;
+      setState(() {
+        _regeneratingCode = false;
+        if (current != null) {
+          _detail = GroupDetail(
+            group: updated,
+            members: current.members,
+            transfers: current.transfers,
+          );
+        }
+      });
+      _showSnack('Invite code changed to ${updated.inviteCode}.');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _regeneratingCode = false);
+      _showSnack(
+        'Could not regenerate the invite code: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+    }
   }
 
   Future<void> _addMember() async {
@@ -457,50 +516,81 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
             ),
             const SizedBox(height: 14),
             Container(
-              padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
               decoration: BoxDecoration(
                 color: colors.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'INVITE CODE',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: colors.onSurfaceVariant,
-                            letterSpacing: 0.6,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          group.inviteCode,
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 2,
-                          ),
-                        ),
-                      ],
+                  Text(
+                    'INVITE CODE',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      letterSpacing: 0.6,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  IconButton(
-                    key: const ValueKey('copy-invite-code'),
-                    tooltip: 'Copy invite code',
-                    onPressed: () => _copyInviteCode(group.inviteCode),
-                    icon: const Icon(Icons.copy_outlined, size: 20),
+                  const SizedBox(height: 2),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        group.inviteCode,
+                        key: const ValueKey('invite-code-value'),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 2,
+                        ),
+                      ),
+                      Wrap(
+                        spacing: 2,
+                        children: [
+                          TextButton.icon(
+                            key: const ValueKey('copy-invite-code'),
+                            onPressed: group.inviteCode.isEmpty
+                                ? null
+                                : () => _copyInviteCode(group.inviteCode),
+                            icon: const Icon(Icons.copy_outlined, size: 18),
+                            label: const Text('Copy'),
+                          ),
+                          if (isOwner)
+                            TextButton.icon(
+                              key: const ValueKey('regenerate-invite-code'),
+                              onPressed: _regeneratingCode
+                                  ? null
+                                  : () => _confirmRegenerateInviteCode(group),
+                              icon: _regeneratingCode
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.autorenew, size: 18),
+                              label: Text(
+                                _regeneratingCode
+                                    ? 'Regenerating...'
+                                    : 'Regenerate',
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
             const SizedBox(height: 8),
             Text(
-              'Share this code so friends can join from Groups > Join with '
-              'Code.',
+              'Share this code so friends can join from Groups > Join by '
+              'Code.${isOwner ? ' Regenerating stops the old code immediately.' : ''}',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colors.onSurfaceVariant,
                 height: 1.35,
@@ -513,7 +603,8 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
               children: [
                 FilledButton.icon(
                   key: const ValueKey('group-send-mod'),
-                  onPressed: (_startingSend || _deletingGroup)
+                  onPressed:
+                      (_startingSend || _deletingGroup || _regeneratingCode)
                       ? null
                       : _openSendMod,
                   icon: const Icon(Icons.send_outlined),
@@ -521,7 +612,8 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                 ),
                 OutlinedButton.icon(
                   key: const ValueKey('group-add-member'),
-                  onPressed: (_addingMember || _deletingGroup)
+                  onPressed:
+                      (_addingMember || _deletingGroup || _regeneratingCode)
                       ? null
                       : _addMember,
                   icon: const Icon(Icons.person_add_alt_1_outlined),
@@ -530,7 +622,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                 if (isOwner)
                   TextButton.icon(
                     key: const ValueKey('group-delete'),
-                    onPressed: _deletingGroup ? null : _confirmDeleteGroup,
+                    onPressed: (_deletingGroup || _regeneratingCode)
+                        ? null
+                        : _confirmDeleteGroup,
                     style: TextButton.styleFrom(foregroundColor: colors.error),
                     icon: Icon(
                       _deletingGroup

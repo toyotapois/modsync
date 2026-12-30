@@ -15,6 +15,7 @@ import '../utils/app_update.dart';
 import '../widgets/live_mod_popup_dialog.dart';
 import '../widgets/send_mod_dialog.dart';
 import 'groups_screen.dart';
+import 'history_screen.dart';
 import 'inbox_screen.dart';
 import 'profiles_screen.dart';
 import 'send_mod_screen.dart';
@@ -523,7 +524,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     await showSendModDialog(
       context,
       cloud: widget.cloud,
+      profiles: widget.profiles,
       initialGroupId: groupId,
+    );
+  }
+
+  void _openHistory() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HistoryScreen(cloud: widget.cloud),
+      ),
     );
   }
 
@@ -563,6 +573,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             SendModScreen(
               key: ValueKey('send-screen-$_sendNonce'),
               cloud: widget.cloud,
+              profiles: widget.profiles,
               initialGroupId: _sendPresetGroupId,
             ),
         ];
@@ -600,6 +611,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     ],
                   ),
             actions: [
+              IconButton(
+                key: const ValueKey('open-history'),
+                tooltip: 'Transfer History',
+                onPressed: _openHistory,
+                icon: const Icon(Icons.history),
+              ),
               IconButton(
                 key: const ValueKey('check-updates'),
                 tooltip: 'Check for Updates',

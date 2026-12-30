@@ -31,3 +31,14 @@ String generateInviteCode([Random? random]) {
 
 /// Invite codes are stored and compared upper-case without surrounding spaces.
 String normalizeInviteCode(String input) => input.trim().toUpperCase();
+
+/// Returns a user-facing problem with a group invite code, or `null` when the
+/// code has the expected shape (5 characters after normalizing).
+String? inviteCodeValidationMessage(String rawCode) {
+  final code = normalizeInviteCode(rawCode);
+  if (code.isEmpty) return 'Enter the invite code.';
+  if (code.length != inviteCodeLength) {
+    return 'Invite codes are $inviteCodeLength characters long.';
+  }
+  return null;
+}

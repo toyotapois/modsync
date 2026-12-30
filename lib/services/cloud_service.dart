@@ -11,6 +11,7 @@ import '../utils/app_update.dart';
 import '../utils/auth_identity.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
+import '../utils/history.dart';
 import '../utils/ids.dart';
 import 'realtime_events.dart';
 
@@ -198,20 +199,41 @@ class CloudService extends ChangeNotifier {
       throw const CloudException('Sign up failed: no user was returned.');
     }
 
-    // 3) Create the public profile row.
+    // 3) Create the public profile row. The `on_auth_user_created` trigger
+    //    (see supabase/schema.sql) may already have inserted it from the auth
+    //    email as `<username>@modsync.local`, so a duplicate on our own id is
+    //    treated as success instead of a taken name.
     try {
       await c.from('users_profile').insert(<String, dynamic>{
         'id': user.id,
         'username': name,
       });
     } on PostgrestException catch (error) {
-      await _signOutQuietly(c);
       if (error.code == '23505') {
-        throw const CloudException(
-          'That name is already taken. Pick another name.',
-        );
+        Map<String, dynamic>? existing;
+        try {
+          existing = await c
+              .from('users_profile')
+              .select('id, username')
+              .eq('id', user.id)
+              .maybeSingle();
+        } catch (_) {
+          existing = null;
+        }
+        final existingName = existing?['username']?.toString().trim();
+        if (existingName != null &&
+            existingName.toLowerCase() == name.toLowerCase()) {
+          // The auth trigger already created the same profile row.
+        } else {
+          await _signOutQuietly(c);
+          throw const CloudException(
+            'That name is already taken. Pick another name.',
+          );
+        }
+      } else {
+        await _signOutQuietly(c);
+        rethrow;
       }
-      rethrow;
     }
 
     _user = user;
@@ -440,6 +462,268 @@ class CloudService extends ChangeNotifier {
     return true;
   }
 
+  // --- Transfer history -----------------------------------------------------
+
+  static const String _transferColumns =
+      'id, sender_id, group_id, file_name, file_size, loader, '
+      'mc_version, storage_path, storage_deleted, created_at';
+
+  /// Recent sent + received transfers for the signed-in user, newest first.
+  ///
+  /// Received rows come from the user's `mod_recipients` rows; sent rows come
+  /// from `mod_transfers` created by the user, one entry per recipient so
+  /// every recipient's Accepted / Rejected / Pending badge is visible.
+  Future<List<TransferHistoryEntry>> fetchTransferHistory({
+    int limit = 60,
+  }) async {
+    final uid = _requireUserId();
+    final c = client;
+    final fetchLimit = limit < 1 ? 60 : limit;
+
+    final receivedRows = await c
+        .from('mod_recipients')
+        .select(
+          'id, transfer_id, recipient_id, status, responded_at, created_at',
+        )
+        .eq('recipient_id', uid)
+        .order('created_at', ascending: false)
+        .limit(fetchLimit);
+    final sentTransferRows = await c
+        .from('mod_transfers')
+        .select(_transferColumns)
+        .eq('sender_id', uid)
+        .order('created_at', ascending: false)
+        .limit(fetchLimit);
+
+    final receivedTransferIds = <String>{
+      for (final row in receivedRows)
+        if (row['transfer_id'] is String) row['transfer_id'] as String,
+    }.toList();
+    final receivedTransfers = <String, Map<String, dynamic>>{};
+    if (receivedTransferIds.isNotEmpty) {
+      final rows = await c
+          .from('mod_transfers')
+          .select(_transferColumns)
+          .inFilter('id', receivedTransferIds);
+      for (final row in rows) {
+        final id = row['id'];
+        if (id is String) receivedTransfers[id] = row;
+      }
+    }
+
+    final sentTransferIds = <String>[
+      for (final row in sentTransferRows)
+        if (row['id'] is String) row['id'] as String,
+    ];
+    var sentRecipientRows = <Map<String, dynamic>>[];
+    if (sentTransferIds.isNotEmpty) {
+      sentRecipientRows = await c
+          .from('mod_recipients')
+          .select(
+            'id, transfer_id, recipient_id, status, responded_at, created_at',
+          )
+          .inFilter('transfer_id', sentTransferIds)
+          .order('created_at', ascending: true);
+    }
+    final recipientsByTransfer = <String, List<Map<String, dynamic>>>{};
+    for (final row in sentRecipientRows) {
+      final transferId = row['transfer_id'];
+      if (transferId is String) {
+        recipientsByTransfer.putIfAbsent(transferId, () => []).add(row);
+      }
+    }
+
+    final groupIds = <String>{
+      for (final row in sentTransferRows)
+        if (row['group_id'] is String) row['group_id'] as String,
+    }.toList();
+    final groupNames = <String, String>{};
+    if (groupIds.isNotEmpty) {
+      try {
+        final rows = await c
+            .from('groups')
+            .select('id, name')
+            .inFilter('id', groupIds);
+        for (final row in rows) {
+          final id = row['id'];
+          if (id is String) {
+            groupNames[id] = (row['name'] as String?) ?? 'Group';
+          }
+        }
+      } catch (_) {
+        // Group names are optional decoration; history still loads without.
+      }
+    }
+
+    final userIds = <String>{
+      for (final transfer in receivedTransfers.values)
+        if (transfer['sender_id'] is String) transfer['sender_id'] as String,
+      for (final row in sentRecipientRows)
+        if (row['recipient_id'] is String) row['recipient_id'] as String,
+    }.toList();
+    final usernames = await _usernamesFor(userIds);
+
+    final entries = <TransferHistoryEntry>[];
+    for (final row in receivedRows) {
+      final transferId = row['transfer_id'];
+      if (transferId is! String) continue;
+      final transfer = receivedTransfers[transferId];
+      if (transfer == null) continue;
+      final senderId = (transfer['sender_id'] as String?) ?? '';
+      entries.add(
+        TransferHistoryEntry(
+          transferId: transferId,
+          recipientRowId: row['id'] is String ? row['id'] as String : null,
+          direction: TransferDirection.received,
+          fileName: (transfer['file_name'] as String?) ?? 'mod.jar',
+          fileSize: _asInt(transfer['file_size']),
+          loader: (transfer['loader'] as String?) ?? '',
+          mcVersion: (transfer['mc_version'] as String?) ?? '',
+          counterpartUsername: usernames[senderId] ?? 'unknown',
+          status: RecipientStatus.parse(row['status']),
+          createdAt:
+              _asDate(row['created_at']) ?? _asDate(transfer['created_at']),
+          respondedAt: _asDate(row['responded_at']),
+        ),
+      );
+    }
+    for (final transfer in sentTransferRows) {
+      final transferId = transfer['id'];
+      if (transferId is! String) continue;
+      final groupId = transfer['group_id'];
+      final groupName = groupId is String ? groupNames[groupId] : null;
+      final recipients =
+          recipientsByTransfer[transferId] ?? const <Map<String, dynamic>>[];
+      for (final row in recipients) {
+        final recipientId = (row['recipient_id'] as String?) ?? '';
+        entries.add(
+          TransferHistoryEntry(
+            transferId: transferId,
+            recipientRowId: null,
+            direction: TransferDirection.sent,
+            fileName: (transfer['file_name'] as String?) ?? 'mod.jar',
+            fileSize: _asInt(transfer['file_size']),
+            loader: (transfer['loader'] as String?) ?? '',
+            mcVersion: (transfer['mc_version'] as String?) ?? '',
+            counterpartUsername: usernames[recipientId] ?? 'unknown',
+            status: RecipientStatus.parse(row['status']),
+            groupName: groupName,
+            createdAt:
+                _asDate(transfer['created_at']) ?? _asDate(row['created_at']),
+            respondedAt: _asDate(row['responded_at']),
+          ),
+        );
+      }
+    }
+    return sortHistoryNewestFirst(entries, limit: fetchLimit);
+  }
+
+  /// "Clear Old History": removes completed/old records older than [maxAge]
+  /// (default 7 days) that belong to the signed-in user.
+  ///
+  /// * Received history: deletes the user's own answered `mod_recipients` rows
+  ///   (allowed by the `mod_recipients_delete_own_history` RLS policy).
+  /// * Sent history: deletes old transfers created by the user once none of
+  ///   their `mod_recipients` rows is pending, removing the Storage object
+  ///   first (same order as the per-answer cleanup so the Storage delete
+  ///   policy still sees the transfer row).
+  ///
+  /// Returns the number of deleted records. Partial failures still remove
+  /// what they can and only throw when nothing was cleared and an error hit.
+  Future<int> clearOldHistory({Duration maxAge = historyRetention}) async {
+    final uid = _requireUserId();
+    final c = client;
+    final cutoffIso = historyCutoff(
+      DateTime.now(),
+      maxAge: maxAge,
+    ).toIso8601String();
+    var cleared = 0;
+    Object? firstError;
+
+    // 1) Received: my own completed recipient rows older than the cutoff.
+    try {
+      final rows = await c
+          .from('mod_recipients')
+          .select('id')
+          .eq('recipient_id', uid)
+          .neq('status', 'pending')
+          .lt('created_at', cutoffIso);
+      final ids = <String>[
+        for (final row in rows)
+          if (row['id'] is String) row['id'] as String,
+      ];
+      for (var i = 0; i < ids.length; i += 100) {
+        final end = i + 100 > ids.length ? ids.length : i + 100;
+        final batch = ids.sublist(i, end);
+        final deleted = await c
+            .from('mod_recipients')
+            .delete()
+            .inFilter('id', batch)
+            .eq('recipient_id', uid)
+            .neq('status', 'pending')
+            .select('id');
+        cleared += deleted.length;
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
+
+    // 2) Sent: old transfers of mine with no pending recipient rows.
+    try {
+      final transfers = await c
+          .from('mod_transfers')
+          .select('id, storage_path, storage_deleted')
+          .eq('sender_id', uid)
+          .lt('created_at', cutoffIso);
+      final ids = <String>[
+        for (final row in transfers)
+          if (row['id'] is String) row['id'] as String,
+      ];
+      if (ids.isNotEmpty) {
+        final recipientRows = await c
+            .from('mod_recipients')
+            .select('transfer_id, status')
+            .inFilter('transfer_id', ids);
+        final blocked = <String>{
+          for (final row in recipientRows)
+            if (row['status'] == 'pending' && row['transfer_id'] is String)
+              row['transfer_id'] as String,
+        };
+        final storage = c.storage.from(AppConfig.modsBucket);
+        for (final transfer in transfers) {
+          final id = transfer['id'];
+          if (id is! String || blocked.contains(id)) continue;
+          final path = (transfer['storage_path'] as String?) ?? '';
+          final alreadyDeleted = transfer['storage_deleted'] == true;
+          if (!alreadyDeleted && path.isNotEmpty) {
+            try {
+              await storage.remove(<String>[path]);
+            } catch (_) {
+              // Leave the row for the server-side cleanup_old_mods backstop.
+              continue;
+            }
+          }
+          try {
+            final deleted = await c
+                .from('mod_transfers')
+                .delete()
+                .eq('id', id)
+                .eq('sender_id', uid)
+                .select('id');
+            cleared += deleted.length;
+          } catch (_) {
+            // Skip this transfer and keep clearing the rest.
+          }
+        }
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
+
+    if (cleared == 0 && firstError != null) throw firstError;
+    return cleared;
+  }
+
   // --- Groups ---------------------------------------------------------------
 
   /// Groups the current user belongs to, newest first.
@@ -534,12 +818,9 @@ class CloudService extends ChangeNotifier {
   /// harmless and returns the same group.
   Future<GroupInfo> joinGroupByCode(String rawCode) async {
     _requireUserId();
+    final problem = inviteCodeValidationMessage(rawCode);
+    if (problem != null) throw CloudException(problem);
     final code = normalizeInviteCode(rawCode);
-    if (code.length != inviteCodeLength) {
-      throw const CloudException(
-        'Invite codes are $inviteCodeLength characters long.',
-      );
-    }
     final response = await client.rpc(
       'join_group_by_code',
       params: <String, dynamic>{'p_code': code},
@@ -550,6 +831,40 @@ class CloudService extends ChangeNotifier {
     final row = Map<String, dynamic>.from(response);
     final groupId = row['id'] as String;
     return _groupFromRow(row, memberCount: await _memberCount(groupId));
+  }
+
+  /// Replaces a group's invite code with a freshly generated 5-character code.
+  /// Only the owner can rotate it: the RLS update policy plus the explicit
+  /// `created_by` filter make the update touch zero rows for anyone else.
+  Future<GroupInfo> regenerateInviteCode(String groupId) async {
+    final uid = _requireUserId();
+    final c = client;
+    for (var attempt = 0; attempt < 6; attempt++) {
+      final code = generateInviteCode();
+      try {
+        final rows = await c
+            .from('groups')
+            .update(<String, dynamic>{'invite_code': code})
+            .eq('id', groupId)
+            .eq('created_by', uid)
+            .select('id, name, invite_code, created_by, created_at');
+        if (rows.isEmpty) {
+          throw const CloudException(
+            'Only the group owner can regenerate the invite code, or the '
+            'group was deleted.',
+          );
+        }
+        final row = rows.first;
+        final id = row['id'] as String;
+        return _groupFromRow(row, memberCount: await _memberCount(id));
+      } on PostgrestException catch (error) {
+        if (error.code == '23505') continue; // Random code collision: retry.
+        rethrow;
+      }
+    }
+    throw const CloudException(
+      'Could not generate a unique invite code. Please try again.',
+    );
   }
 
   /// Loads a group, its members and every mod sent to it with per-member

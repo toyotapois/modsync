@@ -27,17 +27,47 @@ class ModFilesPanel extends StatefulWidget {
   State<ModFilesPanel> createState() => _ModFilesPanelState();
 }
 
+enum _ModFilter { all, enabled, disabled }
+
 class _ModFilesPanelState extends State<ModFilesPanel> {
   bool _busy = false;
   bool _bootstrapped = false;
   FolderAccessStatus _status = FolderAccessStatus.notSet;
   String? _folder;
   List<ModFile> _files = const <ModFile>[];
+  final TextEditingController _search = TextEditingController();
+  _ModFilter _filter = _ModFilter.all;
 
   @override
   void initState() {
     super.initState();
+    _search.addListener(_onSearchChanged);
     _bootstrap();
+  }
+
+  @override
+  void dispose() {
+    _search.removeListener(_onSearchChanged);
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _onSearchChanged() {
+    if (mounted) setState(() {});
+  }
+
+  List<ModFile> get _visibleFiles {
+    final query = _search.text.trim().toLowerCase();
+    return <ModFile>[
+      for (final file in _files)
+        if ((query.isEmpty || file.name.toLowerCase().contains(query)) &&
+            switch (_filter) {
+              _ModFilter.all => true,
+              _ModFilter.enabled => file.isEnabled,
+              _ModFilter.disabled => !file.isEnabled,
+            })
+          file,
+    ];
   }
 
   Future<void> _bootstrap() async {
@@ -323,6 +353,11 @@ class _ModFilesPanelState extends State<ModFilesPanel> {
     final colors = theme.colorScheme;
     final canUseFolder = _status == FolderAccessStatus.accessible;
     final canMutate = canUseFolder && !_busy;
+    final visibleFiles = _visibleFiles;
+    final enabledCount = _files.where((file) => file.isEnabled).length;
+    final disabledCount = _files.length - enabledCount;
+    final filtering =
+        _search.text.trim().isNotEmpty || _filter != _ModFilter.all;
 
     return Card(
       child: Padding(
@@ -356,7 +391,11 @@ class _ModFilesPanelState extends State<ModFilesPanel> {
                       ),
                     ),
                   ),
-                Tag('${_files.length}'),
+                Tag(
+                  filtering
+                      ? '${visibleFiles.length}/${_files.length}'
+                      : '${_files.length}',
+                ),
               ],
             ),
             const SizedBox(height: 4),
@@ -368,6 +407,57 @@ class _ModFilesPanelState extends State<ModFilesPanel> {
                 height: 1.35,
               ),
             ),
+            if (canUseFolder && _files.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('mods-search'),
+                controller: _search,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  hintText: 'Search mods...',
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: _search.text.isEmpty
+                      ? null
+                      : IconButton(
+                          key: const ValueKey('mods-search-clear'),
+                          tooltip: 'Clear search',
+                          onPressed: _search.clear,
+                          icon: const Icon(Icons.close, size: 18),
+                        ),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    key: const ValueKey('mods-filter-all'),
+                    label: Text('All (${_files.length})'),
+                    visualDensity: VisualDensity.compact,
+                    selected: _filter == _ModFilter.all,
+                    onSelected: (_) => setState(() => _filter = _ModFilter.all),
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey('mods-filter-enabled'),
+                    label: Text('Enabled ($enabledCount)'),
+                    visualDensity: VisualDensity.compact,
+                    selected: _filter == _ModFilter.enabled,
+                    onSelected: (_) =>
+                        setState(() => _filter = _ModFilter.enabled),
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey('mods-filter-disabled'),
+                    label: Text('Disabled ($disabledCount)'),
+                    visualDensity: VisualDensity.compact,
+                    selected: _filter == _ModFilter.disabled,
+                    onSelected: (_) =>
+                        setState(() => _filter = _ModFilter.disabled),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -403,18 +493,23 @@ class _ModFilesPanelState extends State<ModFilesPanel> {
                     'No .jar or .jar.disabled files in this folder yet.\n'
                     'Use "Add Test .jar" or "Import .jar" to add one.',
               )
+            else if (visibleFiles.isEmpty)
+              const EmptyState(
+                icon: Icons.search_off_outlined,
+                message: 'No mods match the current search or filter.',
+              )
             else
-              ..._buildFileRows(theme),
+              ..._buildFileRows(theme, visibleFiles),
           ],
         ),
       ),
     );
   }
 
-  List<Widget> _buildFileRows(ThemeData theme) {
+  List<Widget> _buildFileRows(ThemeData theme, List<ModFile> files) {
     final rows = <Widget>[];
-    for (var i = 0; i < _files.length; i++) {
-      final file = _files[i];
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
       if (i > 0) rows.add(const Divider(height: 1));
       rows.add(
         _ModFileTile(

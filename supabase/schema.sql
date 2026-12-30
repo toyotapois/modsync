@@ -1,7 +1,10 @@
 -- ============================================================================
--- ModSync - Supabase schema for Phase 3 (adds Realtime publication, update
--- checker seeds and Storage cleanup helper). NON-DESTRUCTIVE + IDEMPOTENT:
--- safe to run on a fresh project or on top of the existing Phase 2 database.
+-- ModSync - Supabase schema for Phase 4 v1.1.0 (adds the auth -> users_profile
+-- trigger, invite_code hardening + backfill + BEFORE INSERT generator,
+-- history-cleanup RLS delete policy, plus everything from Phases 2-3).
+-- NON-DESTRUCTIVE + IDEMPOTENT: safe to run on a fresh project or on top of
+-- an existing Phase 2/3 database. The public user table is always
+-- `public.users_profile` (there is no separate profiles table).
 -- ============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -39,6 +42,40 @@ create table if not exists public.users_profile (
 );
 create unique index if not exists users_profile_username_lower_idx
   on public.users_profile (lower(username));
+
+-- Phase 4: Auth trigger that creates the public profile row automatically for
+-- every new auth user. Auth emails are `<username>@modsync.local`, so the
+-- username is the local part before `@`. `on conflict (id) do nothing` makes
+-- it safe when the app also inserts the row after signUp.
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.users_profile (id, username)
+  values (new.id, split_part(new.email, '@', 1))
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+revoke all on function public.handle_new_user() from public, anon, authenticated;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- Backfill profiles for auth users created before the trigger existed. Existing
+-- rows are kept; any unique-name collision is skipped silently.
+insert into public.users_profile (id, username)
+select u.id, split_part(u.email, '@', 1)
+from auth.users u
+where u.email is not null
+  and split_part(u.email, '@', 1) <> ''
+on conflict do nothing;
 
 -- A group of friends sharing mods. `invite_code` is a short 5-character code.
 create table if not exists public.groups (
@@ -99,6 +136,10 @@ alter table public.users_profile
   add column if not exists created_at timestamptz not null default now();
 alter table public.groups
   add column if not exists created_at timestamptz not null default now();
+-- Phase 4: invite_code may be missing on older databases. Added nullable first
+-- so existing rows stay valid, then backfilled + constrained below.
+alter table public.groups
+  add column if not exists invite_code text;
 alter table public.group_members
   add column if not exists created_at timestamptz not null default now();
 alter table public.mod_transfers
@@ -112,15 +153,119 @@ alter table public.mod_recipients
 alter table public.mod_recipients
   add column if not exists created_at timestamptz not null default now();
 
+-- ---------------------------------------------------------------------------
+-- 1b) Phase 4: group invite_code generator, backfill + unique constraint
+-- ---------------------------------------------------------------------------
+-- Short uppercase codes from an unambiguous alphabet (no 0/O/1/I/L), same as
+-- the app's `generateInviteCode()` in lib/utils/ids.dart.
+create or replace function public.generate_group_invite_code()
+returns text
+language plpgsql
+volatile
+set search_path = public
+as $$
+declare
+  v_alphabet constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code text;
+  v_attempt integer := 0;
+begin
+  loop
+    v_attempt := v_attempt + 1;
+    select string_agg(
+             substr(v_alphabet, 1 + floor(random() * length(v_alphabet))::int, 1),
+             ''
+           )
+      into v_code
+    from generate_series(1, 5);
+    exit when not exists (
+      select 1 from public.groups where invite_code = v_code
+    );
+    if v_attempt >= 50 then
+      -- Practically unreachable fallback: still short (8 chars) + uppercase.
+      v_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+      exit;
+    end if;
+  end loop;
+  return v_code;
+end;
+$$;
+
+-- BEFORE INSERT trigger: fills a missing code automatically and normalizes
+-- supplied codes to trimmed uppercase. The app supplies its own code on
+-- createGroup; this keeps raw SQL inserts working too.
+create or replace function public.set_group_invite_code()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.invite_code is null or btrim(new.invite_code) = '' then
+    new.invite_code := public.generate_group_invite_code();
+  else
+    new.invite_code := upper(btrim(new.invite_code));
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists groups_set_invite_code on public.groups;
+create trigger groups_set_invite_code
+  before insert on public.groups
+  for each row execute function public.set_group_invite_code();
+
+revoke all on function public.generate_group_invite_code() from public, anon, authenticated;
+revoke all on function public.set_group_invite_code() from public, anon, authenticated;
+
+-- Nullable-safe backfill: every existing group without a code gets a fresh,
+-- unique 5-character uppercase code. Runs only when such rows exist.
+do $$
+declare
+  v_group record;
+begin
+  for v_group in
+    select id from public.groups
+    where invite_code is null or btrim(invite_code) = ''
+  loop
+    update public.groups
+    set invite_code = public.generate_group_invite_code()
+    where id = v_group.id;
+  end loop;
+end $$;
+
+-- Add the unique constraint idempotently (fresh tables already have it from
+-- `create table`), then mark the column NOT NULL once every row is backfilled.
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conrelid = 'public.groups'::regclass
+      and conname = 'groups_invite_code_key'
+  ) then
+    alter table public.groups
+      add constraint groups_invite_code_key unique (invite_code);
+  end if;
+
+  if not exists (select 1 from public.groups where invite_code is null) then
+    alter table public.groups alter column invite_code set not null;
+  end if;
+end $$;
+
 -- Default server invite code. CHANGE IT after running this script!
--- Phase 3 update-checker settings are seeded alongside it. `on conflict do
--- nothing` keeps any value you already changed (invite code, URLs, notes).
+-- SECURITY NOTE - rotate `app_config.invite_code` whenever it leaks or after a
+-- batch of sign-ups; deleting the old row/value stops new sign-ups with it:
+--   update public.app_config set value = 'YOUR-NEW-CODE' where key = 'invite_code';
+-- Existing accounts keep signing in; only Sign Up compares against this row.
+--
+-- Phase 3/4 update-checker settings are seeded alongside it. `on conflict (key)
+-- do nothing` keeps any value you already changed (invite code, URLs, notes).
 -- Release assets are expected to be named exactly like the URLs below.
 insert into public.app_config (key, value)
 values
   ('invite_code', 'MODSYNC'),
-  ('latest_version', '1.0.0'),
-  ('update_notes', 'Initial release.'),
+  ('latest_version', '1.1.0'),
+  ('update_notes', 'Phase 4: batch and profile send, invite code UI, transfer history, profile tools.'),
   ('update_url_android_arm64',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-arm64-v8a-release.apk'),
   ('update_url_android_armv7',
@@ -224,6 +369,12 @@ begin
     raise exception 'Not signed in.' using errcode = '28000';
   end if;
 
+  -- Codes are compared case-insensitively via trim + upper; empty input is
+  -- simply "not found" (the function never reveals which codes exist).
+  if v_code = '' then
+    return null;
+  end if;
+
   select * into v_group
   from public.groups g
   where g.invite_code = v_code;
@@ -277,7 +428,7 @@ grant select, insert, delete on public.mod_transfers to authenticated;
 grant update (storage_deleted) on public.mod_transfers to authenticated;
 
 revoke all on public.mod_recipients from anon, authenticated;
-grant select, insert on public.mod_recipients to authenticated;
+grant select, insert, delete on public.mod_recipients to authenticated;
 grant update (status, responded_at) on public.mod_recipients to authenticated;
 
 -- ---------------------------------------------------------------------------
@@ -389,9 +540,23 @@ create policy mod_recipients_update_recipient on public.mod_recipients
   using (recipient_id = auth.uid())
   with check (recipient_id = auth.uid());
 
+-- Phase 4: "Clear Old History" may delete only my own ALREADY ANSWERED
+-- received rows. Pending rows can never be deleted by a recipient, so a
+-- transfer cannot silently disappear from the sender's pending list.
+drop policy if exists mod_recipients_delete_own_history on public.mod_recipients;
+create policy mod_recipients_delete_own_history on public.mod_recipients
+  for delete to authenticated
+  using (recipient_id = auth.uid() and status <> 'pending');
+
 -- ---------------------------------------------------------------------------
 -- 5) Storage: private `mods` bucket + object policies
 -- ---------------------------------------------------------------------------
+-- STORAGE BUCKET FILE SIZE LIMIT: `mods` is private and enforces a hard
+-- 50 MB (52,428,800 bytes) per-file limit server-side, matching
+-- AppConfig.maxModFileBytes. The upsert below re-applies the limit on every
+-- run, which also fixes buckets created earlier with no limit.
+-- Change it in Dashboard > Storage > mods > Settings or with SQL:
+--   update storage.buckets set file_size_limit = 52428800 where id = 'mods';
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('mods', 'mods', false, 52428800)
 on conflict (id) do update

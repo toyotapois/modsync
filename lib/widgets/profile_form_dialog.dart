@@ -19,6 +19,47 @@ Future<bool?> showProfileFormDialog(
   );
 }
 
+/// Confirmation dialog for deleting a local profile. Deleting only removes
+/// the app metadata; the mods folder and its files are never touched.
+Future<bool> confirmDeleteProfile(
+  BuildContext context,
+  ModProfile profile,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) {
+      final colors = Theme.of(dialogContext).colorScheme;
+      return AlertDialog(
+        key: const ValueKey('delete-profile-dialog'),
+        icon: Icon(Icons.delete_outline, color: colors.error),
+        title: Text('Delete "${profile.name}"?'),
+        content: const Text(
+          'This removes the profile from ModSync on this device only.\n\n'
+          'Files in its mods folder are never deleted - your .jar mods stay '
+          'in the folder and can be added to another profile later.',
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('delete-profile-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('delete-profile-confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.error,
+              foregroundColor: colors.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete Profile'),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
+}
+
 /// Form for a local profile: name, loader, MC version and mods folder.
 class ProfileFormDialog extends StatefulWidget {
   const ProfileFormDialog({super.key, required this.store, this.existing});

@@ -3,12 +3,14 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:modsync/models/cloud_models.dart';
 import 'package:modsync/models/mod_profile.dart';
 import 'package:modsync/services/folder_service.dart';
 import 'package:modsync/services/profile_store.dart';
 import 'package:modsync/utils/auth_identity.dart';
 import 'package:modsync/utils/cloud_errors.dart';
 import 'package:modsync/utils/format.dart';
+import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
@@ -51,6 +53,21 @@ void main() {
 
     test('normalizeInviteCode trims and upper-cases', () {
       expect(normalizeInviteCode('  ab2cd '), 'AB2CD');
+    });
+
+    test('inviteCodeValidationMessage validates empty, length and shape', () {
+      expect(inviteCodeValidationMessage(''), 'Enter the invite code.');
+      expect(inviteCodeValidationMessage('   '), 'Enter the invite code.');
+      expect(
+        inviteCodeValidationMessage('ab'),
+        'Invite codes are 5 characters long.',
+      );
+      expect(
+        inviteCodeValidationMessage('abcdef'),
+        'Invite codes are 5 characters long.',
+      );
+      expect(inviteCodeValidationMessage('  ab2cd '), isNull);
+      expect(inviteCodeValidationMessage('ZZZZZ'), isNull);
     });
   });
 
@@ -375,5 +392,156 @@ void main() {
         contains('FileSystemException'),
       );
     });
+  });
+
+  group('history helpers', () {
+    TransferHistoryEntry entry({
+      required String transferId,
+      String? recipientRowId,
+      required TransferDirection direction,
+      required RecipientStatus status,
+      DateTime? createdAt,
+      String fileName = 'mod.jar',
+      String counterpartUsername = 'bob',
+    }) {
+      return TransferHistoryEntry(
+        transferId: transferId,
+        recipientRowId: recipientRowId,
+        direction: direction,
+        fileName: fileName,
+        fileSize: 1024,
+        loader: 'Forge',
+        mcVersion: '1.20.1',
+        counterpartUsername: counterpartUsername,
+        status: status,
+        createdAt: createdAt,
+      );
+    }
+
+    test('historyCutoff and isHistoryOlderThan use a strict 7-day window', () {
+      final now = DateTime.utc(2026, 12, 30, 12);
+      expect(historyRetention, const Duration(days: 7));
+      expect(historyCutoff(now), DateTime.utc(2026, 12, 23, 12));
+      expect(
+        isHistoryOlderThan(DateTime.utc(2026, 12, 23, 11, 59), now),
+        isTrue,
+      );
+      expect(isHistoryOlderThan(DateTime.utc(2026, 12, 23, 12), now), isFalse);
+      expect(isHistoryOlderThan(DateTime.utc(2026, 12, 29), now), isFalse);
+      expect(isHistoryOlderThan(null, now), isFalse);
+    });
+
+    test('sortHistoryNewestFirst orders newest first and respects limit', () {
+      final older = entry(
+        transferId: 't1',
+        direction: TransferDirection.received,
+        status: RecipientStatus.accepted,
+        createdAt: DateTime.utc(2026, 12, 20),
+      );
+      final middle = entry(
+        transferId: 't2',
+        direction: TransferDirection.received,
+        status: RecipientStatus.accepted,
+        createdAt: DateTime.utc(2026, 12, 25),
+      );
+      final newest = entry(
+        transferId: 't3',
+        direction: TransferDirection.received,
+        status: RecipientStatus.pending,
+        createdAt: DateTime.utc(2026, 12, 29),
+      );
+      final unknown = entry(
+        transferId: 't4',
+        direction: TransferDirection.received,
+        status: RecipientStatus.pending,
+      );
+      final sorted = sortHistoryNewestFirst([older, unknown, newest, middle]);
+      expect(sorted.map((e) => e.transferId), ['t3', 't2', 't1', 't4']);
+      expect(
+        sortHistoryNewestFirst([
+          older,
+          newest,
+          middle,
+        ], limit: 2).map((e) => e.transferId),
+        ['t3', 't2'],
+      );
+    });
+
+    test(
+      'oldHistoryEntries keeps pending, fresh and pending-transfer rows',
+      () {
+        final now = DateTime.utc(2026, 12, 30, 12);
+        final old = DateTime.utc(2026, 12, 20);
+        final fresh = DateTime.utc(2026, 12, 29);
+
+        final oldReceivedDone = entry(
+          transferId: 'r-done',
+          recipientRowId: 'rr1',
+          direction: TransferDirection.received,
+          status: RecipientStatus.accepted,
+          createdAt: old,
+        );
+        final oldReceivedPending = entry(
+          transferId: 'r-pending',
+          recipientRowId: 'rr2',
+          direction: TransferDirection.received,
+          status: RecipientStatus.pending,
+          createdAt: old,
+        );
+        final freshReceived = entry(
+          transferId: 'r-fresh',
+          recipientRowId: 'rr3',
+          direction: TransferDirection.received,
+          status: RecipientStatus.accepted,
+          createdAt: fresh,
+        );
+        final oldSentDoneA = entry(
+          transferId: 's-done',
+          direction: TransferDirection.sent,
+          status: RecipientStatus.accepted,
+          counterpartUsername: 'carol',
+          createdAt: old,
+        );
+        final oldSentDoneB = entry(
+          transferId: 's-done',
+          direction: TransferDirection.sent,
+          status: RecipientStatus.rejected,
+          counterpartUsername: 'dave',
+          createdAt: old,
+        );
+        final oldSentPendingA = entry(
+          transferId: 's-pending',
+          direction: TransferDirection.sent,
+          status: RecipientStatus.accepted,
+          counterpartUsername: 'carol',
+          createdAt: old,
+        );
+        final oldSentPendingB = entry(
+          transferId: 's-pending',
+          direction: TransferDirection.sent,
+          status: RecipientStatus.pending,
+          counterpartUsername: 'dave',
+          createdAt: old,
+        );
+
+        final eligible = oldHistoryEntries(<TransferHistoryEntry>[
+          oldReceivedDone,
+          oldReceivedPending,
+          freshReceived,
+          oldSentDoneA,
+          oldSentDoneB,
+          oldSentPendingA,
+          oldSentPendingB,
+        ], now);
+
+        expect(eligible.map((e) => (e.transferId, e.status)).toList(), [
+          ('r-done', RecipientStatus.accepted),
+          ('s-done', RecipientStatus.accepted),
+          ('s-done', RecipientStatus.rejected),
+        ]);
+        expect(isCompletedHistoryEntry(oldSentDoneA), isTrue);
+        expect(isCompletedHistoryEntry(oldReceivedPending), isFalse);
+      },
+    );
   });
 }

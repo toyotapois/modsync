@@ -24,7 +24,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -38,6 +38,31 @@ jobs:
 
       - name: Install dependencies
         run: flutter pub get
+
+      # Release signing: when the repository secrets are configured, the
+      # base64 keystore is decoded to a temp file and all four ANDROID_* env
+      # vars are exported through GITHUB_ENV for the build step. Without the
+      # secrets the build falls back to the debug signing config (see
+      # android/app/build.gradle.kts).
+      - name: Configure Android release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/modsync-release.jks"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Android release keystore configured."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 secret is not set; release APKs will use the debug signing fallback."
+          fi
 
       # Flutter 3.50+ enforces its minimum Gradle/AGP/Kotlin versions itself, so
       # no dependency-validation bypass flag is needed here.
