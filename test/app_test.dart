@@ -1,0 +1,2183 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:modsync/config.dart';
+import 'package:modsync/main.dart';
+import 'package:modsync/models/cloud_models.dart';
+import 'package:modsync/models/mod_profile.dart';
+import 'package:modsync/screens/inbox_screen.dart';
+import 'package:modsync/services/cloud_service.dart';
+import 'package:modsync/services/profile_store.dart';
+import 'package:modsync/services/realtime_events.dart';
+import 'package:modsync/services/update_service.dart';
+import 'package:modsync/theme.dart';
+import 'package:modsync/utils/app_update.dart';
+import 'package:modsync/utils/auth_identity.dart';
+import 'package:modsync/utils/cloud_errors.dart';
+import 'package:modsync/utils/ids.dart';
+import 'package:modsync/widgets/send_mod_form.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
+import 'package:url_launcher/url_launcher.dart' show LaunchMode;
+
+/// In-memory stand-in for [CloudService]: no Supabase, no network. Every call
+/// is recorded so the tests can assert on the exact writes.
+class FakeCloudService extends CloudService {
+  FakeCloudService({
+    bool signedIn = true,
+    String username = 'alice',
+    String userId = 'u-alice',
+  }) : _signedIn = signedIn,
+       _username = username,
+       _userId = userId,
+       super.test();
+
+  bool _signedIn;
+  String _username;
+  String _userId;
+
+  @override
+  bool get isSignedIn => _signedIn;
+  @override
+  String? get username => _signedIn ? _username : null;
+  @override
+  String? get userId => _signedIn ? _userId : null;
+
+  // --- Auth ---
+  final List<Map<String, String>> signInCalls = [];
+  final List<Map<String, String>> signUpCalls = [];
+  String? signInError;
+  String? signUpError;
+  int signOutCalls = 0;
+
+  void becomeSignedIn({String username = 'alice', String userId = 'u-alice'}) {
+    _signedIn = true;
+    _username = username;
+    _userId = userId;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> signIn({required String username, required String pin}) async {
+    signInCalls.add(<String, String>{'username': username, 'pin': pin});
+    if (signInError != null) throw CloudException(signInError!);
+    becomeSignedIn(username: normalizeUsername(username));
+  }
+
+  @override
+  Future<void> signUp({
+    required String username,
+    required String pin,
+    required String inviteCode,
+  }) async {
+    signUpCalls.add(<String, String>{
+      'username': username,
+      'pin': pin,
+      'inviteCode': inviteCode,
+    });
+    if (signUpError != null) throw CloudException(signUpError!);
+    becomeSignedIn(username: normalizeUsername(username), userId: 'u-new');
+  }
+
+  @override
+  Future<void> signOut() async {
+    signOutCalls++;
+    _signedIn = false;
+    notifyListeners();
+  }
+
+  // --- Inbox ---
+  final List<InboxItem> inboxItems = [];
+  int pendingCountValue = 0;
+  int fetchInboxCalls = 0;
+  String? fetchInboxError;
+  int fetchPendingItemCalls = 0;
+  String? fetchPendingItemError;
+  final Set<String> answeredElsewhere = <String>{};
+  final Map<String, Uint8List> downloads = {};
+  final List<({String recipientRowId, bool accept})> responses = [];
+  final List<({String transferId, String storagePath})> cleanups = [];
+  bool cleanupShouldFail = false;
+
+  @override
+  Future<int> pendingCount() async => pendingCountValue;
+
+  @override
+  Future<List<InboxItem>> fetchPendingInbox() async {
+    fetchInboxCalls++;
+    if (fetchInboxError != null) throw CloudException(fetchInboxError!);
+    final list = inboxItems
+        .where((item) => !answeredElsewhere.contains(item.recipientRowId))
+        .toList();
+    pendingCountValue = list.length;
+    return list;
+  }
+
+  @override
+  Future<InboxItem?> fetchPendingInboxItem(String recipientRowId) async {
+    fetchPendingItemCalls++;
+    if (fetchPendingItemError != null) {
+      throw CloudException(fetchPendingItemError!);
+    }
+    if (answeredElsewhere.contains(recipientRowId)) return null;
+    for (final item in inboxItems) {
+      if (item.recipientRowId == recipientRowId) return item;
+    }
+    return null;
+  }
+
+  @override
+  Future<Uint8List> downloadMod(String storagePath) async {
+    final bytes = downloads[storagePath];
+    if (bytes == null) {
+      throw const CloudException(
+        'The file is no longer in Storage (it may have been cleaned up '
+        'already).',
+      );
+    }
+    return bytes;
+  }
+
+  @override
+  Future<bool> respondToTransfer({
+    required String recipientRowId,
+    required bool accept,
+  }) async {
+    responses.add((recipientRowId: recipientRowId, accept: accept));
+    if (answeredElsewhere.contains(recipientRowId)) return false;
+    final before = inboxItems.length;
+    inboxItems.removeWhere((item) => item.recipientRowId == recipientRowId);
+    return inboxItems.length != before;
+  }
+
+  @override
+  Future<bool> cleanupTransferIfDone({
+    required String transferId,
+    required String storagePath,
+  }) async {
+    cleanups.add((transferId: transferId, storagePath: storagePath));
+    if (cleanupShouldFail) {
+      throw const CloudException('cleanup failed');
+    }
+    return true;
+  }
+
+  // --- Groups ---
+  final List<GroupInfo> groups = [];
+  GroupDetail? groupDetail;
+  int fetchGroupDetailCalls = 0;
+  String? fetchGroupsError;
+  String? fetchGroupDetailError;
+  String? createGroupError;
+  String? joinGroupError;
+  String? addMemberError;
+  final List<String> createdGroupNames = [];
+  final List<String> joinedCodes = [];
+  final List<String> deletedGroupIds = [];
+  String? deleteGroupError;
+  final List<({String groupId, String username})> addedMembers = [];
+
+  // --- Updates / Realtime ---
+  Map<String, String> appConfig = const <String, String>{};
+  String? fetchAppConfigError;
+  int fetchAppConfigCalls = 0;
+  final List<void Function(RecipientRealtimeEvent)> inboxEventListeners = [];
+  final List<void Function()> groupsChangeListeners = [];
+  final List<void Function()> groupDetailChangeListeners = [];
+  int inboxSubscribeCalls = 0;
+  int inboxUnsubscribeCalls = 0;
+  int groupsSubscribeCalls = 0;
+  int groupsUnsubscribeCalls = 0;
+  int groupDetailSubscribeCalls = 0;
+  int groupDetailUnsubscribeCalls = 0;
+
+  @override
+  Future<Map<String, String>> fetchAppConfig() async {
+    fetchAppConfigCalls++;
+    if (fetchAppConfigError != null) {
+      throw CloudException(fetchAppConfigError!);
+    }
+    return Map<String, String>.of(appConfig);
+  }
+
+  @override
+  RealtimeSubscription subscribeToInbox({
+    required void Function(RecipientRealtimeEvent event) onEvent,
+  }) {
+    inboxSubscribeCalls++;
+    inboxEventListeners.add(onEvent);
+    return RealtimeSubscription(() async {
+      if (inboxEventListeners.remove(onEvent)) inboxUnsubscribeCalls++;
+    });
+  }
+
+  @override
+  RealtimeSubscription subscribeToGroups({required void Function() onChange}) {
+    groupsSubscribeCalls++;
+    groupsChangeListeners.add(onChange);
+    return RealtimeSubscription(() async {
+      if (groupsChangeListeners.remove(onChange)) groupsUnsubscribeCalls++;
+    });
+  }
+
+  @override
+  RealtimeSubscription subscribeToGroupDetail({
+    required String groupId,
+    required void Function() onChange,
+  }) {
+    groupDetailSubscribeCalls++;
+    groupDetailChangeListeners.add(onChange);
+    return RealtimeSubscription(() async {
+      if (groupDetailChangeListeners.remove(onChange)) {
+        groupDetailUnsubscribeCalls++;
+      }
+    });
+  }
+
+  void emitInbox(RecipientRealtimeEvent event) {
+    for (final listener in List.of(inboxEventListeners)) {
+      listener(event);
+    }
+  }
+
+  void emitGroupsChange() {
+    for (final listener in List.of(groupsChangeListeners)) {
+      listener();
+    }
+  }
+
+  void emitGroupDetailChange() {
+    for (final listener in List.of(groupDetailChangeListeners)) {
+      listener();
+    }
+  }
+
+  final List<
+    ({
+      String fileName,
+      Uint8List bytes,
+      String loader,
+      String mcVersion,
+      String? groupId,
+      String? recipientUsername,
+    })
+  >
+  sentMods = [];
+  String? sendModError;
+
+  @override
+  Future<List<GroupInfo>> fetchMyGroups() async {
+    if (fetchGroupsError != null) throw CloudException(fetchGroupsError!);
+    return List<GroupInfo>.of(groups);
+  }
+
+  @override
+  Future<GroupInfo> createGroup(String name) async {
+    createdGroupNames.add(name);
+    if (createGroupError != null) throw CloudException(createGroupError!);
+    final group = GroupInfo(
+      id: 'g${groups.length + 10}',
+      name: name.trim(),
+      inviteCode: 'NEW42',
+      createdBy: _userId,
+      memberCount: 1,
+    );
+    groups.insert(0, group);
+    return group;
+  }
+
+  @override
+  Future<GroupInfo> joinGroupByCode(String rawCode) async {
+    joinedCodes.add(rawCode);
+    if (joinGroupError != null) throw CloudException(joinGroupError!);
+    final group = GroupInfo(
+      id: 'g-joined',
+      name: 'Joined Group',
+      inviteCode: normalizeInviteCode(rawCode),
+      createdBy: 'u-bob',
+      memberCount: 2,
+    );
+    groups.insert(0, group);
+    return group;
+  }
+
+  @override
+  Future<GroupDetail> fetchGroupDetail(String groupId) async {
+    fetchGroupDetailCalls++;
+    if (fetchGroupDetailError != null) {
+      throw CloudException(fetchGroupDetailError!);
+    }
+    final detail = groupDetail;
+    if (detail != null && detail.group.id == groupId) return detail;
+    throw const CloudException('Group not found. It may have been deleted.');
+  }
+
+  @override
+  Future<String> addMemberByUsername(String groupId, String rawUsername) async {
+    final name = normalizeUsername(rawUsername);
+    addedMembers.add((groupId: groupId, username: name));
+    if (addMemberError != null) throw CloudException(addMemberError!);
+    return name;
+  }
+
+  @override
+  Future<void> deleteGroup(String groupId) async {
+    if (deleteGroupError != null) throw CloudException(deleteGroupError!);
+    deletedGroupIds.add(groupId);
+    groups.removeWhere((group) => group.id == groupId);
+    if (groupDetail?.group.id == groupId) groupDetail = null;
+  }
+
+  @override
+  Future<SendModResult> sendMod({
+    required String fileName,
+    required Uint8List bytes,
+    required String loader,
+    required String mcVersion,
+    String? groupId,
+    String? recipientUsername,
+  }) async {
+    sentMods.add((
+      fileName: fileName,
+      bytes: bytes,
+      loader: loader,
+      mcVersion: mcVersion,
+      groupId: groupId,
+      recipientUsername: recipientUsername,
+    ));
+    if (sendModError != null) throw CloudException(sendModError!);
+    if (groupId != null) {
+      final group = groups.firstWhere(
+        (g) => g.id == groupId,
+        orElse: () => const GroupInfo(
+          id: 'g',
+          name: 'Group',
+          inviteCode: 'ABCDE',
+          createdBy: 'u',
+        ),
+      );
+      return SendModResult(
+        transferId: 't-new',
+        fileName: fileName,
+        recipientUsernames: const <String>['bob', 'carol'],
+        groupName: group.name,
+      );
+    }
+    return SendModResult(
+      transferId: 't-new',
+      fileName: fileName,
+      recipientUsernames: <String>[normalizeUsername(recipientUsername ?? '')],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+Future<ProfileStore> _storeWith(List<ModProfile> profiles) async {
+  SharedPreferencesAsyncPlatform.instance =
+      InMemorySharedPreferencesAsync.empty();
+  final store = ProfileStore(preferences: SharedPreferencesAsync());
+  await store.load();
+  for (final profile in profiles) {
+    await store.add(profile);
+  }
+  return store;
+}
+
+ModProfile _profile({
+  required String id,
+  String? name,
+  String loader = 'Forge',
+  String mcVersion = '1.20.1',
+  required String folder,
+}) {
+  return ModProfile(
+    id: id,
+    name: name ?? '$loader $mcVersion',
+    loader: loader,
+    mcVersion: mcVersion,
+    folderUriOrPath: folder,
+  );
+}
+
+Directory _tempDir([String prefix = 'mods']) {
+  final dir = Directory.systemTemp.createTempSync('modsync_test_${prefix}_');
+  addTearDown(() {
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  });
+  return dir;
+}
+
+InboxItem _inboxItem({
+  String recipientRowId = 'r1',
+  String transferId = 't1',
+  String fileName = 'cool_mod.jar',
+  String loader = 'Forge',
+  String mcVersion = '1.20.1',
+  String senderUsername = 'bob',
+  String senderId = 'u-bob',
+  String? storagePath,
+  int? fileSize = 2048,
+}) {
+  return InboxItem(
+    recipientRowId: recipientRowId,
+    transferId: transferId,
+    senderId: senderId,
+    senderUsername: senderUsername,
+    fileName: fileName,
+    fileSize: fileSize,
+    loader: loader,
+    mcVersion: mcVersion,
+    storagePath: storagePath ?? '$transferId/$fileName',
+    createdAt: DateTime(2026, 12, 29, 10, 30),
+  );
+}
+
+const ModProfile _groupOwnerProfile = ModProfile(
+  id: 'local-1',
+  name: 'Main Forge',
+  loader: 'Forge',
+  mcVersion: '1.20.1',
+  folderUriOrPath: r'C:\Mods\MainForge',
+);
+
+UpdateService _updateServiceFor(
+  AppRuntimeInfo info, {
+  List<({Uri url, LaunchMode mode})>? opened,
+  bool openResult = true,
+}) {
+  return UpdateService(
+    loadRuntimeInfo: () async => info,
+    openUrl: (url, mode) async {
+      opened?.add((url: url, mode: mode));
+      return openResult;
+    },
+  );
+}
+
+Future<void> _pumpApp(
+  WidgetTester tester, {
+  required FakeCloudService cloud,
+  required ProfileStore store,
+  FolderPicker? pickFolder,
+  UpdateService? updateService,
+  int initialTab = 0,
+  Size size = const Size(1200, 2600),
+}) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    ModSyncApp(
+      cloud: cloud,
+      profiles: store,
+      pickFolder: pickFolder,
+      updateService: updateService,
+      initialTab: initialTab,
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+/// Lets real `dart:io` work (folder access check, writing the installed .jar)
+/// finish outside the fake-async test clock, then settles the UI.
+Future<void> _settleIo(WidgetTester tester) async {
+  // Real dart:io file access/save runs outside the fake-async clock. Wait at
+  // least ~0.4s of real time so the install, save and cleanup all complete
+  // (busy buttons are disabled while working, without an animating spinner).
+  for (var i = 0; i < 60; i++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+    if (find.byType(CircularProgressIndicator).evaluate().isEmpty && i >= 19) {
+      break;
+    }
+  }
+  await tester.pumpAndSettle();
+}
+
+/// Lets the current snackbar time out so the next one is not confused with it.
+Future<void> _finishSnackBar(WidgetTester tester) async {
+  await tester.pump(const Duration(seconds: 7));
+  await tester.pumpAndSettle();
+}
+
+/// Advances fake time past the Realtime debounce timers and settles the UI.
+Future<void> _pumpRealtime(WidgetTester tester) async {
+  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pumpAndSettle();
+}
+
+Iterable<Badge> _visibleBadges(WidgetTester tester) {
+  return tester
+      .widgetList<Badge>(find.byType(Badge))
+      .where((badge) => badge.isLabelVisible);
+}
+
+void main() {
+  group('Authentication', () {
+    testWidgets('signed-out users see AuthScreen; validation and errors show', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService(signedIn: false);
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+
+      // No invitation field while signing in.
+      expect(find.text('Sign In'), findsWidgets);
+      expect(find.byKey(const ValueKey('auth-invite')), findsNothing);
+
+      // Empty submit shows field validation.
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('Enter a name.'), findsOneWidget);
+      expect(find.text('Enter your 4-digit PIN.'), findsOneWidget);
+      expect(cloud.signInCalls, isEmpty);
+
+      // Short PIN, then a server-side rejection.
+      await tester.enterText(find.byKey(const ValueKey('auth-name')), 'Alice');
+      await tester.enterText(find.byKey(const ValueKey('auth-pin')), '12');
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('The PIN must be exactly 4 digits.'), findsOneWidget);
+      expect(cloud.signInCalls, isEmpty);
+
+      cloud.signInError = 'Invalid name or PIN.';
+      await tester.enterText(find.byKey(const ValueKey('auth-pin')), '1234');
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(cloud.signInCalls.single, {'username': 'Alice', 'pin': '1234'});
+      expect(find.text('Invalid name or PIN.'), findsOneWidget);
+
+      // Successful sign in enters the home shell.
+      cloud.signInError = null;
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('@alice'), findsOneWidget);
+      expect(find.text('Sign Out'), findsOneWidget);
+      expect(find.byKey(const ValueKey('mobile-nav')), findsOneWidget);
+      expect(find.text('Profiles'), findsWidgets);
+    });
+
+    testWidgets('sign up requires the server invite code', (tester) async {
+      final cloud = FakeCloudService(signedIn: false);
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+
+      await tester.tap(find.text('Sign Up'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('auth-invite')), findsOneWidget);
+      expect(find.text('Create Account'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const ValueKey('auth-name')), 'Bob');
+      await tester.enterText(find.byKey(const ValueKey('auth-pin')), '4321');
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('Enter the server invite code.'), findsOneWidget);
+      expect(cloud.signUpCalls, isEmpty);
+
+      cloud.signUpError = 'Invalid invite code.';
+      await tester.enterText(
+        find.byKey(const ValueKey('auth-invite')),
+        'WRONG',
+      );
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(cloud.signUpCalls.single, {
+        'username': 'Bob',
+        'pin': '4321',
+        'inviteCode': 'WRONG',
+      });
+      expect(find.text('Invalid invite code.'), findsOneWidget);
+
+      cloud.signUpError = null;
+      await tester.enterText(
+        find.byKey(const ValueKey('auth-invite')),
+        'MODSYNC',
+      );
+      await tester.tap(find.byKey(const ValueKey('auth-submit')));
+      await tester.pumpAndSettle();
+      expect(cloud.signUpCalls.last['inviteCode'], 'MODSYNC');
+      expect(find.text('@bob'), findsOneWidget);
+    });
+
+    testWidgets('Sign Out returns to AuthScreen', (tester) async {
+      final cloud = FakeCloudService();
+      final store = await _storeWith(const <ModProfile>[_groupOwnerProfile]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+
+      expect(find.text('@alice'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('sign-out')));
+      await tester.pumpAndSettle();
+      expect(cloud.signOutCalls, 1);
+      expect(find.byKey(const ValueKey('auth-submit')), findsOneWidget);
+      expect(find.text('@alice'), findsNothing);
+    });
+  });
+
+  group('Mobile shell + Inbox', () {
+    testWidgets(
+      'bottom navigation has 3 tabs and the Inbox tab shows a badge',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.inboxItems.add(_inboxItem());
+        final store = await _storeWith(const <ModProfile>[_groupOwnerProfile]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+
+        final navBar = tester.widget<NavigationBar>(
+          find.byKey(const ValueKey('mobile-nav')),
+        );
+        expect(
+          navBar.destinations
+              .cast<NavigationDestination>()
+              .map((d) => d.label)
+              .toList(),
+          ['Profiles', 'Inbox', 'Groups'],
+        );
+        expect(navBar.selectedIndex, 0);
+        expect(_visibleBadges(tester), isNotEmpty);
+        expect(
+          find.descendant(of: find.byType(Badge), matching: find.text('1')),
+          findsWidgets,
+        );
+      },
+    );
+
+    testWidgets('Accept installs into the single matching profile', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final bytes = Uint8List.fromList(<int>[1, 2, 3, 4, 5]);
+      cloud.inboxItems.add(_inboxItem());
+      cloud.downloads['t1/cool_mod.jar'] = bytes;
+      final matchingDir = _tempDir('matching');
+      final otherDir = _tempDir('other');
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Forge Main', folder: matchingDir.path),
+        _profile(
+          id: 'p2',
+          name: 'Fabric Main',
+          loader: 'Fabric',
+          folder: otherDir.path,
+        ),
+      ]);
+
+      await _pumpApp(tester, cloud: cloud, store: store);
+      await tester.tap(find.text('Inbox'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('cool_mod.jar'), findsOneWidget);
+      expect(find.text('From @bob'), findsOneWidget);
+      expect(find.text('Minecraft 1.20.1'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+      await _settleIo(tester);
+
+      // The file landed in the matching profile's folder with the exact bytes.
+      final saved = File(
+        '${matchingDir.path}${Platform.pathSeparator}cool_mod.jar',
+      );
+      expect(saved.existsSync(), isTrue);
+      expect(saved.readAsBytesSync(), bytes);
+      expect(
+        File(
+          '${otherDir.path}${Platform.pathSeparator}cool_mod.jar',
+        ).existsSync(),
+        isFalse,
+      );
+
+      // The recipient row was accepted and the auto-cleanup ran.
+      expect(cloud.responses, [(recipientRowId: 'r1', accept: true)]);
+      expect(cloud.cleanups, [
+        (transferId: 't1', storagePath: 't1/cool_mod.jar'),
+      ]);
+      expect(
+        find.textContaining('Installed "cool_mod.jar" into "Forge Main".'),
+        findsOneWidget,
+      );
+      expect(cloud.responses.single.accept, isTrue);
+
+      // The list refreshed: item is gone and the badge is hidden.
+      expect(find.text('cool_mod.jar'), findsNothing);
+      expect(find.textContaining('No pending mods.'), findsWidgets);
+      expect(_visibleBadges(tester), isEmpty);
+    });
+
+    testWidgets('Accept with 0 matching profiles offers Create & Install', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final bytes = Uint8List.fromList(<int>[9, 8, 7]);
+      cloud.inboxItems.add(_inboxItem());
+      cloud.downloads['t1/cool_mod.jar'] = bytes;
+      final store = await _storeWith(const <ModProfile>[]);
+      final pickedDir = _tempDir('picked');
+      var pickerCalls = 0;
+
+      await _pumpApp(
+        tester,
+        cloud: cloud,
+        store: store,
+        initialTab: 1,
+        pickFolder: () async {
+          pickerCalls++;
+          return pickedDir.path;
+        },
+      );
+
+      // Cancel first: nothing is created or installed.
+      await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+      await tester.pumpAndSettle();
+      expect(find.text('No profile for Forge 1.20.1'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(store.profiles, isEmpty);
+      expect(pickerCalls, 0);
+      expect(cloud.responses, isEmpty);
+      expect(find.text('cool_mod.jar'), findsOneWidget);
+
+      // Now confirm "Create & Install".
+      await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+      await tester.pumpAndSettle();
+      expect(find.text('Create & Install'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('inbox-create-install')));
+      await _settleIo(tester);
+
+      expect(pickerCalls, 1);
+      expect(store.profiles, hasLength(1));
+      final created = store.profiles.single;
+      expect(created.name, 'Forge 1.20.1');
+      expect(created.loader, 'Forge');
+      expect(created.mcVersion, '1.20.1');
+      expect(created.folderUriOrPath, pickedDir.path);
+
+      final saved = File(
+        '${pickedDir.path}${Platform.pathSeparator}cool_mod.jar',
+      );
+      expect(saved.existsSync(), isTrue);
+      expect(saved.readAsBytesSync(), bytes);
+      expect(cloud.responses.single.accept, isTrue);
+      expect(cloud.cleanups.single.transferId, 't1');
+      expect(find.textContaining('Installed "cool_mod.jar"'), findsOneWidget);
+      expect(find.text('cool_mod.jar'), findsNothing);
+      expect(find.textContaining('No pending mods.'), findsWidgets);
+    });
+
+    testWidgets('Accept with several matching profiles lets the user pick', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final bytes = Uint8List.fromList(<int>[4, 4, 4, 4]);
+      cloud.inboxItems.add(_inboxItem());
+      cloud.downloads['t1/cool_mod.jar'] = bytes;
+      final firstDir = _tempDir('first');
+      final secondDir = _tempDir('second');
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Forge A', folder: firstDir.path),
+        _profile(id: 'p2', name: 'Forge B', folder: secondDir.path),
+      ]);
+
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+      await tester.tap(find.byKey(const ValueKey('inbox-accept-r1')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Choose a profile'), findsOneWidget);
+      expect(
+        find.textContaining('2 profiles match Forge 1.20.1'),
+        findsOneWidget,
+      );
+      expect(find.text('Forge A'), findsOneWidget);
+      expect(find.text('Forge B'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('pick-profile-p2')));
+      await _settleIo(tester);
+
+      final saved = File(
+        '${secondDir.path}${Platform.pathSeparator}cool_mod.jar',
+      );
+      expect(saved.existsSync(), isTrue);
+      expect(saved.readAsBytesSync(), bytes);
+      expect(
+        File(
+          '${firstDir.path}${Platform.pathSeparator}cool_mod.jar',
+        ).existsSync(),
+        isFalse,
+      );
+      expect(cloud.responses.single.accept, isTrue);
+      expect(store.profiles, hasLength(2));
+      expect(
+        find.textContaining('Installed "cool_mod.jar" into "Forge B".'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('Reject answers the transfer and reports cleanup warnings', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.inboxItems.addAll(<InboxItem>[
+        _inboxItem(),
+        _inboxItem(
+          recipientRowId: 'r2',
+          transferId: 't2',
+          fileName: 'other.jar',
+        ),
+      ]);
+      final store = await _storeWith(const <ModProfile>[]);
+
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+      expect(find.text('2 pending mods'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('inbox-reject-r1')));
+      await tester.pumpAndSettle();
+      expect(cloud.responses.single, (recipientRowId: 'r1', accept: false));
+      expect(cloud.cleanups.single, (
+        transferId: 't1',
+        storagePath: 't1/cool_mod.jar',
+      ));
+      expect(find.text('Rejected "cool_mod.jar".'), findsOneWidget);
+      expect(find.text('cool_mod.jar'), findsNothing);
+      expect(find.text('other.jar'), findsOneWidget);
+      await _finishSnackBar(tester);
+
+      // A failed server cleanup must not fail the reject itself.
+      cloud.cleanupShouldFail = true;
+      await tester.tap(find.byKey(const ValueKey('inbox-reject-r2')));
+      await tester.pumpAndSettle();
+      expect(cloud.responses.last, (recipientRowId: 'r2', accept: false));
+      expect(
+        find.textContaining('Rejected "other.jar". Server file cleanup failed'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('No pending mods.'), findsWidgets);
+    });
+
+    testWidgets('Inbox load errors are shown with a retry button', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.fetchInboxError = 'Database permission denied: run schema.';
+      final store = await _storeWith(const <ModProfile>[]);
+
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+      expect(find.textContaining('Database permission denied'), findsWidgets);
+      cloud.fetchInboxError = null;
+      cloud.inboxItems.add(_inboxItem());
+      await tester.tap(find.widgetWithText(FilledButton, 'Try Again'));
+      await tester.pumpAndSettle();
+      expect(find.text('cool_mod.jar'), findsOneWidget);
+    });
+  });
+
+  group('Groups', () {
+    testWidgets('create group, join by code, and show errors inline', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.groups.add(
+        const GroupInfo(
+          id: 'g1',
+          name: 'Survival Crew',
+          inviteCode: 'AB2CD',
+          createdBy: 'u-alice',
+          memberCount: 2,
+        ),
+      );
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+      expect(find.text('Survival Crew'), findsOneWidget);
+      expect(find.text('Owner'), findsOneWidget);
+      expect(find.text('2 members'), findsOneWidget);
+      expect(find.text('Code AB2CD'), findsOneWidget);
+
+      // --- New Group ---
+      await tester.tap(find.byKey(const ValueKey('new-group')));
+      await tester.pumpAndSettle();
+      expect(find.text('New Group'), findsWidgets);
+      await tester.tap(find.byKey(const ValueKey('new-group-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.text('Enter a group name.'), findsOneWidget);
+      expect(cloud.createdGroupNames, isEmpty);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('new-group-name')),
+        'Builders',
+      );
+      await tester.tap(find.byKey(const ValueKey('new-group-confirm')));
+      await tester.pumpAndSettle();
+      expect(cloud.createdGroupNames, ['Builders']);
+      expect(
+        find.textContaining('Group "Builders" created. Invite code: NEW42'),
+        findsOneWidget,
+      );
+      expect(find.text('Builders'), findsOneWidget);
+      expect(find.text('Code NEW42'), findsOneWidget);
+      await _finishSnackBar(tester);
+
+      // --- Join with Code ---
+      await tester.tap(find.byKey(const ValueKey('join-group')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('join-group-code')),
+        'xy',
+      );
+      await tester.tap(find.byKey(const ValueKey('join-group-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.text('Invite codes are 5 characters long.'), findsOneWidget);
+      expect(cloud.joinedCodes, isEmpty);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('join-group-code')),
+        'xy7pq',
+      );
+      await tester.tap(find.byKey(const ValueKey('join-group-confirm')));
+      await tester.pumpAndSettle();
+      expect(cloud.joinedCodes, ['xy7pq']);
+      expect(find.text('Joined "Joined Group".'), findsOneWidget);
+      expect(find.text('Joined Group'), findsOneWidget);
+      expect(find.text('Code XY7PQ'), findsOneWidget);
+      await _finishSnackBar(tester);
+
+      // Unknown codes keep the dialog open with the error inline.
+      cloud.joinGroupError = 'No group found with invite code ZZZZZ.';
+      await tester.tap(find.byKey(const ValueKey('join-group')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('join-group-code')),
+        'ZZZZZ',
+      );
+      await tester.tap(find.byKey(const ValueKey('join-group-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('No group found with invite code ZZZZZ.'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('join-group-confirm')), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets(
+      'group detail shows members, statuses, Add Member and Send Mod dialog',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = GroupDetail(
+          group: const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 3,
+          ),
+          members: const <GroupMember>[
+            GroupMember(id: 'u-alice', username: 'alice'),
+            GroupMember(id: 'u-bob', username: 'bob'),
+            GroupMember(id: 'u-carol', username: 'carol'),
+          ],
+          transfers: <GroupTransfer>[
+            GroupTransfer(
+              id: 't1',
+              senderId: 'u-alice',
+              senderUsername: 'alice',
+              fileName: 'jei.jar',
+              fileSize: 2048,
+              loader: 'Forge',
+              mcVersion: '1.20.1',
+              storagePath: 't1/jei.jar',
+              storageDeleted: false,
+              createdAt: DateTime(2026, 12, 29, 10, 30),
+              recipients: const <RecipientStatusRow>[
+                RecipientStatusRow(
+                  userId: 'u-bob',
+                  username: 'bob',
+                  status: RecipientStatus.accepted,
+                ),
+                RecipientStatusRow(
+                  userId: 'u-carol',
+                  username: 'carol',
+                  status: RecipientStatus.rejected,
+                ),
+              ],
+            ),
+            GroupTransfer(
+              id: 't2',
+              senderId: 'u-bob',
+              senderUsername: 'bob',
+              fileName: 'sodium.jar',
+              fileSize: 1024,
+              loader: 'Fabric',
+              mcVersion: '1.20.1',
+              storagePath: 't2/sodium.jar',
+              storageDeleted: true,
+              createdAt: DateTime(2026, 12, 28, 9, 15),
+              recipients: const <RecipientStatusRow>[
+                RecipientStatusRow(
+                  userId: 'u-alice',
+                  username: 'alice',
+                  status: RecipientStatus.pending,
+                ),
+              ],
+            ),
+          ],
+        );
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+        await tester.tap(find.byKey(const ValueKey('group-g1')));
+        await tester.pumpAndSettle();
+
+        // Header + invite code + members.
+        expect(find.text('INVITE CODE'), findsOneWidget);
+        expect(find.text('AB2CD'), findsOneWidget);
+        expect(find.text('@alice (you)'), findsNWidgets(2));
+        expect(find.text('@bob'), findsNWidgets(2));
+        expect(find.text('@carol'), findsNWidgets(2));
+        expect(find.text('MEMBERS (3)'), findsOneWidget);
+        expect(find.text('Owner'), findsNWidgets(2));
+
+        // Transfers with per-member statuses.
+        expect(find.text('SENT MODS (2)'), findsOneWidget);
+        expect(find.text('jei.jar'), findsOneWidget);
+        expect(find.text('sodium.jar'), findsOneWidget);
+        expect(find.text('Accepted'), findsOneWidget);
+        expect(find.text('Rejected'), findsOneWidget);
+        expect(find.text('Pending'), findsOneWidget);
+        expect(find.text('File on server'), findsOneWidget);
+        expect(find.text('File removed from server'), findsOneWidget);
+        expect(
+          find.text('by @alice · 2026-12-29 10:30 · 2.0 KB'),
+          findsOneWidget,
+        );
+        expect(find.text('Minecraft 1.20.1'), findsNWidgets(2));
+        expect(find.text('Forge'), findsOneWidget);
+        expect(find.text('Fabric'), findsOneWidget);
+
+        // Copy the invite code.
+        String? copied;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.setData') {
+            copied =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        await tester.tap(find.byKey(const ValueKey('copy-invite-code')));
+        await tester.pumpAndSettle();
+        expect(copied, 'AB2CD');
+        expect(find.text('Invite code AB2CD copied.'), findsOneWidget);
+        await _finishSnackBar(tester);
+
+        // --- Add Member ---
+        final callsBefore = cloud.fetchGroupDetailCalls;
+        await tester.tap(find.byKey(const ValueKey('group-add-member')));
+        await tester.pumpAndSettle();
+        expect(find.text('Add Member'), findsWidgets);
+        await tester.enterText(
+          find.byKey(const ValueKey('add-member-field')),
+          'dave',
+        );
+        await tester.tap(find.byKey(const ValueKey('add-member-confirm')));
+        await tester.pumpAndSettle();
+        expect(cloud.addedMembers, [(groupId: 'g1', username: 'dave')]);
+        expect(find.text('@dave added to the group.'), findsOneWidget);
+        expect(cloud.fetchGroupDetailCalls, callsBefore + 1);
+        await _finishSnackBar(tester);
+
+        // Errors stay inline in the dialog.
+        cloud.addMemberError = 'No ModSync user found with @ghost.';
+        await tester.tap(find.byKey(const ValueKey('group-add-member')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('add-member-field')),
+          'ghost',
+        );
+        await tester.tap(find.byKey(const ValueKey('add-member-confirm')));
+        await tester.pumpAndSettle();
+        expect(find.text('No ModSync user found with @ghost.'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('add-member-confirm')),
+          findsOneWidget,
+        );
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+
+        // --- Send Mod opens the dialog with this group pre-selected ---
+        await tester.tap(find.byKey(const ValueKey('group-send-mod')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('send-submit')), findsOneWidget);
+        expect(find.text('Drag & drop a .jar file here'), findsNothing);
+        expect(find.text('Survival Crew (3 members)'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('send-dialog-close')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('send-submit')), findsNothing);
+        expect(find.text('Survival Crew'), findsNWidgets(2));
+      },
+    );
+  });
+
+  group('Desktop layout', () {
+    testWidgets(
+      'Windows uses a 4-item rail and group Send Mod opens the Send Mod tab',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        try {
+          final cloud = FakeCloudService();
+          final detail = GroupDetail(
+            group: const GroupInfo(
+              id: 'g1',
+              name: 'Survival Crew',
+              inviteCode: 'AB2CD',
+              createdBy: 'u-alice',
+              memberCount: 2,
+            ),
+            members: const <GroupMember>[
+              GroupMember(id: 'u-alice', username: 'alice'),
+              GroupMember(id: 'u-bob', username: 'bob'),
+            ],
+            transfers: const <GroupTransfer>[],
+          );
+          cloud.groups.add(detail.group);
+          cloud.groupDetail = detail;
+          final store = await _storeWith(const <ModProfile>[
+            _groupOwnerProfile,
+          ]);
+
+          await _pumpApp(
+            tester,
+            cloud: cloud,
+            store: store,
+            size: const Size(1440, 1000),
+          );
+
+          expect(find.byKey(const ValueKey('mobile-nav')), findsNothing);
+          final railFinder = find.byKey(const ValueKey('desktop-rail'));
+          expect(railFinder, findsOneWidget);
+          final rail = tester.widget<NavigationRail>(railFinder);
+          expect(rail.destinations, hasLength(4));
+          expect(rail.selectedIndex, 0);
+          expect(find.text('Sign Out'), findsOneWidget);
+          expect(find.text('@alice'), findsOneWidget);
+
+          // Profiles tab content is shown on the rail.
+          expect(find.text('Main Forge'), findsOneWidget);
+
+          // Groups -> open group -> Send Mod switches to the Send Mod tab.
+          await tester.tap(find.text('Groups').first);
+          await tester.pumpAndSettle();
+          expect(find.text('Survival Crew'), findsOneWidget);
+
+          await tester.tap(find.byKey(const ValueKey('group-g1')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('group-send-mod')), findsOneWidget);
+
+          await tester.tap(find.byKey(const ValueKey('group-send-mod')));
+          await tester.pumpAndSettle();
+
+          final railAfter = tester.widget<NavigationRail>(railFinder);
+          expect(railAfter.selectedIndex, 3);
+          expect(find.text('Drag & drop a .jar file here'), findsOneWidget);
+          // The form loaded the groups and pre-selected the group we came from.
+          expect(find.text('Survival Crew (2 members)'), findsOneWidget);
+          expect(find.byKey(const ValueKey('group-send-mod')), findsNothing);
+        } finally {
+          // Must be reset inside the test body: the framework checks debug
+          // variables before tear-downs run.
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
+  });
+
+  group('Send Mod form', () {
+    testWidgets('validates files, sends to a group and to a username', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.groups.add(
+        const GroupInfo(
+          id: 'g1',
+          name: 'Survival Crew',
+          inviteCode: 'AB2CD',
+          createdBy: 'u-alice',
+          memberCount: 3,
+        ),
+      );
+      ({String name, Uint8List bytes})? nextPick;
+      var pickCalls = 0;
+
+      tester.view.physicalSize = const Size(1000, 2600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: modSyncLightTheme(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: SendModForm(
+                cloud: cloud,
+                initialGroupId: 'g1',
+                pickFileOverride: () async {
+                  pickCalls++;
+                  return nextPick;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Group is pre-selected and listed in the dropdown.
+      expect(find.text('Survival Crew (3 members)'), findsOneWidget);
+
+      // Nothing chosen yet.
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose or drop a .jar file first.'), findsOneWidget);
+      expect(cloud.sentMods, isEmpty);
+
+      // Wrong extension is rejected.
+      nextPick = (name: 'notes.txt', bytes: Uint8List.fromList(<int>[1, 2]));
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Only .jar files can be sent ("notes.txt" was not added).'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('send-remove-file')), findsNothing);
+
+      // Files over 50 MB are rejected before any upload.
+      nextPick = (
+        name: 'huge.jar',
+        bytes: Uint8List(AppConfig.maxModFileBytes + 1),
+      );
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('The limit is 50 MB'), findsOneWidget);
+      expect(find.byKey(const ValueKey('send-remove-file')), findsNothing);
+      expect(cloud.sentMods, isEmpty);
+
+      // Empty files are rejected.
+      nextPick = (name: 'empty.jar', bytes: Uint8List(0));
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      expect(find.text('"empty.jar" is empty (0 bytes).'), findsOneWidget);
+
+      // A valid file is selected and shown.
+      final groupBytes = Uint8List.fromList(<int>[10, 20, 30, 40]);
+      nextPick = (name: r'C:\downloads\cool_mod.jar', bytes: groupBytes);
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      expect(pickCalls, 4);
+      expect(find.text('cool_mod.jar'), findsOneWidget);
+      expect(find.byKey(const ValueKey('send-remove-file')), findsOneWidget);
+
+      // Loader + Minecraft version are required.
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('Select the mod loader.'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('send-loader')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Fabric').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('Enter the Minecraft version.'), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('send-mc-version')),
+        '1.20.1',
+      );
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+
+      expect(cloud.sentMods, hasLength(1));
+      final groupSend = cloud.sentMods.single;
+      expect(groupSend.fileName, 'cool_mod.jar');
+      expect(groupSend.bytes, groupBytes);
+      expect(groupSend.loader, 'Fabric');
+      expect(groupSend.mcVersion, '1.20.1');
+      expect(groupSend.groupId, 'g1');
+      expect(groupSend.recipientUsername, isNull);
+      expect(find.text('Sent "cool_mod.jar" to @bob, @carol.'), findsOneWidget);
+      // The file selection is cleared after a successful send.
+      expect(find.byKey(const ValueKey('send-remove-file')), findsNothing);
+      await _finishSnackBar(tester);
+
+      // --- Send to a single username (with a server error first) ---
+      await tester.tap(find.text('Username'));
+      await tester.pumpAndSettle();
+      final userBytes = Uint8List.fromList(<int>[7, 7, 7]);
+      nextPick = (name: 'friend_mod.jar', bytes: userBytes);
+      await tester.tap(find.byKey(const ValueKey('send-pick-file')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text("Enter the recipient's username."), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('send-username')),
+        'alice',
+      );
+      cloud.sendModError = 'You cannot send a mod to yourself.';
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('You cannot send a mod to yourself.'), findsOneWidget);
+      expect(cloud.sentMods, hasLength(2));
+      // The selected file survives a failed send so the user can retry.
+      expect(find.byKey(const ValueKey('send-remove-file')), findsOneWidget);
+
+      cloud.sendModError = null;
+      await tester.enterText(
+        find.byKey(const ValueKey('send-username')),
+        'bob',
+      );
+      await tester.tap(find.byKey(const ValueKey('send-submit')));
+      await tester.pumpAndSettle();
+      expect(cloud.sentMods, hasLength(3));
+      final userSend = cloud.sentMods.last;
+      expect(userSend.fileName, 'friend_mod.jar');
+      expect(userSend.bytes, userBytes);
+      expect(userSend.groupId, isNull);
+      expect(userSend.recipientUsername, 'bob');
+      expect(find.text('Sent "friend_mod.jar" to @bob.'), findsOneWidget);
+    });
+  });
+
+  group('Phase 3 Realtime + live popup', () {
+    testWidgets(
+      'Realtime INSERT shows a deduped, non-stacking popup; Reject uses shared Inbox cleanup',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.inboxItems.addAll(<InboxItem>[
+          _inboxItem(),
+          _inboxItem(
+            recipientRowId: 'r2',
+            transferId: 't2',
+            fileName: 'second.jar',
+          ),
+        ]);
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+
+        expect(cloud.inboxSubscribeCalls, 1);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+        final fetchesBefore = cloud.fetchInboxCalls;
+
+        const insertR1 = RecipientRealtimeEvent(
+          type: RealtimeChangeType.insert,
+          recipientRowId: 'r1',
+          transferId: 't1',
+          status: 'pending',
+        );
+        cloud.emitInbox(insertR1);
+        cloud.emitInbox(insertR1); // duplicate INSERT / refresh overlap
+        await _pumpRealtime(tester);
+
+        // One fetch from the INSERT handler + one re-verification before the
+        // dialog opens; the duplicate INSERT was deduped before fetching.
+        expect(cloud.fetchPendingItemCalls, 2);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+        expect(find.text('New mod received'), findsOneWidget);
+        expect(find.text('From @bob'), findsOneWidget);
+        expect(find.text('cool_mod.jar'), findsOneWidget);
+        expect(find.text('2.0 KB'), findsOneWidget);
+        expect(find.text('Forge'), findsOneWidget);
+        expect(find.text('Minecraft 1.20.1'), findsOneWidget);
+        expect(cloud.fetchInboxCalls, greaterThan(fetchesBefore));
+        expect(_visibleBadges(tester), isNotEmpty);
+
+        // A second mod arrives while the first popup is open: it queues
+        // behind it instead of stacking a second dialog.
+        cloud.emitInbox(
+          const RecipientRealtimeEvent(
+            type: RealtimeChangeType.insert,
+            recipientRowId: 'r2',
+            transferId: 't2',
+            status: 'pending',
+          ),
+        );
+        await _pumpRealtime(tester);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+        expect(find.text('cool_mod.jar'), findsOneWidget);
+        expect(find.text('second.jar'), findsNothing);
+        // Only the INSERT handler fetched r2; it waits behind the open popup.
+        expect(cloud.fetchPendingItemCalls, 3);
+
+        // Reject the first popup: shared InboxActions logic runs cleanup and
+        // the queued popup opens right after.
+        await tester.tap(find.byKey(const ValueKey('live-popup-reject')));
+        await tester.pumpAndSettle();
+        expect(cloud.responses, [(recipientRowId: 'r1', accept: false)]);
+        expect(cloud.cleanups.single, (
+          transferId: 't1',
+          storagePath: 't1/cool_mod.jar',
+        ));
+        expect(find.text('Rejected "cool_mod.jar".'), findsOneWidget);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+        expect(find.text('second.jar'), findsOneWidget);
+        expect(find.text('cool_mod.jar'), findsNothing);
+        await _finishSnackBar(tester);
+
+        await tester.tap(find.byKey(const ValueKey('live-popup-reject')));
+        await tester.pumpAndSettle();
+        expect(cloud.responses.last, (recipientRowId: 'r2', accept: false));
+        expect(cloud.cleanups, hasLength(2));
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+
+        await tester.tap(find.text('Inbox'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('No pending mods.'), findsWidgets);
+        expect(_visibleBadges(tester), isEmpty);
+      },
+    );
+
+    testWidgets('Accept in the live popup installs into a matching profile', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final bytes = Uint8List.fromList(<int>[5, 6, 7, 8]);
+      cloud.inboxItems.add(_inboxItem());
+      cloud.downloads['t1/cool_mod.jar'] = bytes;
+      final modsDir = _tempDir('popup_accept');
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Forge Main', folder: modsDir.path),
+      ]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+
+      cloud.emitInbox(
+        const RecipientRealtimeEvent(
+          type: RealtimeChangeType.insert,
+          recipientRowId: 'r1',
+          transferId: 't1',
+          status: 'pending',
+        ),
+      );
+      await _pumpRealtime(tester);
+      expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('live-popup-accept')));
+      await _settleIo(tester);
+
+      final saved = File(
+        '${modsDir.path}${Platform.pathSeparator}cool_mod.jar',
+      );
+      expect(saved.existsSync(), isTrue);
+      expect(saved.readAsBytesSync(), bytes);
+      expect(cloud.responses.single, (recipientRowId: 'r1', accept: true));
+      expect(cloud.cleanups.single, (
+        transferId: 't1',
+        storagePath: 't1/cool_mod.jar',
+      ));
+      expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+      expect(
+        find.textContaining('Installed "cool_mod.jar" into "Forge Main".'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'Rows already answered on another device are skipped or reported gracefully',
+      (tester) async {
+        // Case 1: already answered before the INSERT is fetched -> no popup.
+        final cloud = FakeCloudService();
+        cloud.inboxItems.add(_inboxItem());
+        cloud.answeredElsewhere.add('r1');
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+        final fetchesBefore = cloud.fetchInboxCalls;
+        cloud.emitInbox(
+          const RecipientRealtimeEvent(
+            type: RealtimeChangeType.insert,
+            recipientRowId: 'r1',
+            transferId: 't1',
+            status: 'pending',
+          ),
+        );
+        await _pumpRealtime(tester);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+        expect(cloud.responses, isEmpty);
+        expect(cloud.fetchInboxCalls, greaterThan(fetchesBefore));
+        expect(_visibleBadges(tester), isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Accept race: answered while the popup is open saves a copy and reports it',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final bytes = Uint8List.fromList(<int>[1, 3, 5]);
+        cloud.inboxItems.add(_inboxItem());
+        cloud.downloads['t1/cool_mod.jar'] = bytes;
+        final modsDir = _tempDir('popup_race');
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Forge Main', folder: modsDir.path),
+        ]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+        cloud.emitInbox(
+          const RecipientRealtimeEvent(
+            type: RealtimeChangeType.insert,
+            recipientRowId: 'r1',
+            transferId: 't1',
+            status: 'pending',
+          ),
+        );
+        await _pumpRealtime(tester);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+
+        // Another device answers while this user is looking at the popup.
+        cloud.answeredElsewhere.add('r1');
+        await tester.tap(find.byKey(const ValueKey('live-popup-accept')));
+        await _settleIo(tester);
+
+        final saved = File(
+          '${modsDir.path}${Platform.pathSeparator}cool_mod.jar',
+        );
+        expect(saved.existsSync(), isTrue);
+        expect(cloud.responses.single, (recipientRowId: 'r1', accept: true));
+        expect(cloud.cleanups, isEmpty);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+        expect(
+          find.textContaining('already answered on another device'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('A copy of "cool_mod.jar" was saved'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets('A Realtime status change closes the popup for that row', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.inboxItems.add(_inboxItem());
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+      cloud.emitInbox(
+        const RecipientRealtimeEvent(
+          type: RealtimeChangeType.insert,
+          recipientRowId: 'r1',
+          transferId: 't1',
+          status: 'pending',
+        ),
+      );
+      await _pumpRealtime(tester);
+      expect(find.byKey(const ValueKey('live-mod-popup')), findsOneWidget);
+
+      cloud.answeredElsewhere.add('r1');
+      cloud.emitInbox(
+        const RecipientRealtimeEvent(
+          type: RealtimeChangeType.update,
+          recipientRowId: 'r1',
+          transferId: 't1',
+          status: 'accepted',
+        ),
+      );
+      await _pumpRealtime(tester);
+      expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+      expect(
+        find.text('This mod was already answered on another device.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'Popup fetch failures are ignored while the Inbox still refreshes',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.inboxItems.add(_inboxItem());
+        cloud.fetchPendingItemError = 'offline';
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store);
+        final fetchesBefore = cloud.fetchInboxCalls;
+        cloud.emitInbox(
+          const RecipientRealtimeEvent(
+            type: RealtimeChangeType.insert,
+            recipientRowId: 'r1',
+            transferId: 't1',
+            status: 'pending',
+          ),
+        );
+        await _pumpRealtime(tester);
+        expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+        expect(cloud.fetchInboxCalls, greaterThan(fetchesBefore));
+        expect(find.textContaining('offline'), findsNothing);
+
+        await tester.tap(find.text('Inbox'));
+        await tester.pumpAndSettle();
+        expect(find.text('cool_mod.jar'), findsOneWidget);
+      },
+    );
+
+    testWidgets('Non-pending INSERT events are ignored by the popup', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+      cloud.emitInbox(
+        const RecipientRealtimeEvent(
+          type: RealtimeChangeType.insert,
+          recipientRowId: 'r1',
+          transferId: 't1',
+          status: 'accepted',
+        ),
+      );
+      await _pumpRealtime(tester);
+      expect(cloud.fetchPendingItemCalls, 0);
+      expect(find.byKey(const ValueKey('live-mod-popup')), findsNothing);
+    });
+
+    testWidgets('Resuming the app refreshes the Inbox catch-up list', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 1);
+      expect(find.textContaining('No pending mods.'), findsWidgets);
+
+      // Arrives while the app was backgrounded (no Realtime event): the
+      // resume catch-up refresh picks it up.
+      cloud.inboxItems.add(_inboxItem());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('cool_mod.jar'), findsOneWidget);
+      expect(_visibleBadges(tester), isNotEmpty);
+    });
+  });
+
+  group('Phase 3 Groups realtime + Delete Group', () {
+    testWidgets(
+      'Groups list refreshes live and reports manual refresh errors',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.groups.add(
+          const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 2,
+          ),
+        );
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+        expect(cloud.groupsSubscribeCalls, 1);
+        expect(find.text('Survival Crew'), findsOneWidget);
+
+        cloud.groups.add(
+          const GroupInfo(
+            id: 'g2',
+            name: 'Builders Hub',
+            inviteCode: 'NEW42',
+            createdBy: 'u-bob',
+            memberCount: 1,
+          ),
+        );
+        cloud.emitGroupsChange();
+        await _pumpRealtime(tester);
+        expect(find.text('Builders Hub'), findsOneWidget);
+
+        // Realtime refresh errors stay quiet while a list is already visible.
+        cloud.fetchGroupsError =
+            'Cannot reach the server. Check your internet connection.';
+        cloud.emitGroupsChange();
+        await _pumpRealtime(tester);
+        expect(find.text('Builders Hub'), findsOneWidget);
+        expect(find.textContaining('Refresh failed'), findsNothing);
+
+        // A lifecycle-resume refresh is not a Realtime refresh: errors surface.
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Refresh failed:'), findsOneWidget);
+        await _finishSnackBar(tester);
+      },
+    );
+
+    testWidgets(
+      'Group detail updates statuses live and on resume, quietly on errors',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final pendingDetail = GroupDetail(
+          group: const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 2,
+          ),
+          members: const <GroupMember>[
+            GroupMember(id: 'u-alice', username: 'alice'),
+            GroupMember(id: 'u-bob', username: 'bob'),
+          ],
+          transfers: <GroupTransfer>[
+            GroupTransfer(
+              id: 't1',
+              senderId: 'u-alice',
+              senderUsername: 'alice',
+              fileName: 'jei.jar',
+              fileSize: 2048,
+              loader: 'Forge',
+              mcVersion: '1.20.1',
+              storagePath: 't1/jei.jar',
+              storageDeleted: false,
+              createdAt: DateTime(2026, 12, 29, 10, 30),
+              recipients: const <RecipientStatusRow>[
+                RecipientStatusRow(
+                  userId: 'u-bob',
+                  username: 'bob',
+                  status: RecipientStatus.pending,
+                ),
+              ],
+            ),
+          ],
+        );
+        cloud.groups.add(pendingDetail.group);
+        cloud.groupDetail = pendingDetail;
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+        await tester.tap(find.byKey(const ValueKey('group-g1')));
+        await tester.pumpAndSettle();
+        expect(cloud.groupDetailSubscribeCalls, 1);
+        expect(find.text('Pending'), findsOneWidget);
+
+        GroupDetail withStatus(RecipientStatus status) {
+          return GroupDetail(
+            group: pendingDetail.group,
+            members: pendingDetail.members,
+            transfers: <GroupTransfer>[
+              GroupTransfer(
+                id: 't1',
+                senderId: 'u-alice',
+                senderUsername: 'alice',
+                fileName: 'jei.jar',
+                fileSize: 2048,
+                loader: 'Forge',
+                mcVersion: '1.20.1',
+                storagePath: 't1/jei.jar',
+                storageDeleted: false,
+                createdAt: DateTime(2026, 12, 29, 10, 30),
+                recipients: <RecipientStatusRow>[
+                  RecipientStatusRow(
+                    userId: 'u-bob',
+                    username: 'bob',
+                    status: status,
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
+
+        cloud.groupDetail = withStatus(RecipientStatus.accepted);
+        cloud.emitGroupDetailChange();
+        await _pumpRealtime(tester);
+        expect(find.text('Accepted'), findsOneWidget);
+        expect(find.text('Pending'), findsNothing);
+
+        // Realtime refresh failures with existing data stay silent.
+        cloud.fetchGroupDetailError =
+            'Cannot reach the server. Check your internet connection.';
+        cloud.emitGroupDetailChange();
+        await _pumpRealtime(tester);
+        expect(find.text('Accepted'), findsOneWidget);
+        expect(find.textContaining('Refresh failed'), findsNothing);
+
+        // Resume catch-up refresh.
+        cloud.fetchGroupDetailError = null;
+        cloud.groupDetail = withStatus(RecipientStatus.rejected);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Rejected'), findsOneWidget);
+        expect(cloud.groupDetailUnsubscribeCalls, 0);
+
+        // Leaving the screen unsubscribes.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(cloud.groupDetailUnsubscribeCalls, 1);
+        expect(cloud.groupDetailChangeListeners, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Owner delete: confirm dialog, unsubscribe first, pop, refresh and snackbar',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = GroupDetail(
+          group: const GroupInfo(
+            id: 'g1',
+            name: 'Survival Crew',
+            inviteCode: 'AB2CD',
+            createdBy: 'u-alice',
+            memberCount: 2,
+          ),
+          members: const <GroupMember>[
+            GroupMember(id: 'u-alice', username: 'alice'),
+            GroupMember(id: 'u-bob', username: 'bob'),
+          ],
+          transfers: const <GroupTransfer>[],
+        );
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+        await tester.tap(find.byKey(const ValueKey('group-g1')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('group-delete')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('group-delete')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('delete-group-dialog')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('permanently deletes the group'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('private transfers'), findsOneWidget);
+        expect(
+          find.textContaining('no longer linked to the group'),
+          findsOneWidget,
+        );
+
+        // Cancel keeps the group and its live subscription.
+        await tester.tap(find.byKey(const ValueKey('delete-group-cancel')));
+        await tester.pumpAndSettle();
+        expect(cloud.deletedGroupIds, isEmpty);
+        expect(find.byKey(const ValueKey('delete-group-dialog')), findsNothing);
+        expect(find.text('Survival Crew'), findsWidgets);
+        expect(cloud.groupDetailUnsubscribeCalls, 0);
+
+        // Confirm: unsubscribe, delete, pop back, refresh list, snackbar.
+        await tester.tap(find.byKey(const ValueKey('group-delete')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('delete-group-confirm')));
+        await tester.pumpAndSettle();
+        expect(cloud.deletedGroupIds, ['g1']);
+        expect(cloud.groupDetailUnsubscribeCalls, 1);
+        expect(cloud.groupDetailChangeListeners, isEmpty);
+        expect(find.byKey(const ValueKey('group-delete')), findsNothing);
+        expect(find.textContaining('No groups yet.'), findsWidgets);
+        expect(find.text('Deleted group "Survival Crew".'), findsOneWidget);
+      },
+    );
+
+    testWidgets('Non-owners never see Delete Group', (tester) async {
+      final cloud = FakeCloudService();
+      final detail = GroupDetail(
+        group: const GroupInfo(
+          id: 'g1',
+          name: 'Bobs Group',
+          inviteCode: 'BOB22',
+          createdBy: 'u-bob',
+          memberCount: 2,
+        ),
+        members: const <GroupMember>[
+          GroupMember(id: 'u-bob', username: 'bob'),
+          GroupMember(id: 'u-alice', username: 'alice'),
+        ],
+        transfers: const <GroupTransfer>[],
+      );
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+      await tester.tap(find.byKey(const ValueKey('group-g1')));
+      await tester.pumpAndSettle();
+      expect(find.text('Bobs Group'), findsWidgets);
+      expect(find.byKey(const ValueKey('group-delete')), findsNothing);
+      expect(find.text('Delete Group'), findsNothing);
+      expect(cloud.deletedGroupIds, isEmpty);
+    });
+
+    testWidgets(
+      'Delete failure stays on the detail, re-subscribes and shows an error',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = GroupDetail(
+          group: const GroupInfo(
+            id: 'g1',
+            name: 'My Group',
+            inviteCode: 'MYGRP',
+            createdBy: 'u-alice',
+            memberCount: 1,
+          ),
+          members: const <GroupMember>[
+            GroupMember(id: 'u-alice', username: 'alice'),
+          ],
+          transfers: const <GroupTransfer>[],
+        );
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        cloud.deleteGroupError =
+            'Only the group owner can delete this group, or it was already '
+            'deleted.';
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(tester, cloud: cloud, store: store, initialTab: 2);
+
+        await tester.tap(find.byKey(const ValueKey('group-g1')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('group-delete')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('delete-group-confirm')));
+        await tester.pumpAndSettle();
+
+        expect(cloud.deletedGroupIds, isEmpty);
+        expect(find.byKey(const ValueKey('delete-group-dialog')), findsNothing);
+        expect(find.text('My Group'), findsWidgets);
+        expect(find.byKey(const ValueKey('group-delete')), findsOneWidget);
+        expect(
+          find.textContaining(
+            'Could not delete group: Only the group owner can delete',
+          ),
+          findsOneWidget,
+        );
+        // The live subscription was restored after the failed delete.
+        expect(cloud.groupDetailSubscribeCalls, 2);
+        expect(cloud.groupDetailChangeListeners, hasLength(1));
+      },
+    );
+
+    testWidgets('Signing out unsubscribes Inbox and Groups Realtime channels', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store);
+      expect(cloud.inboxEventListeners, hasLength(1));
+      expect(cloud.groupsChangeListeners, hasLength(1));
+
+      await tester.tap(find.byKey(const ValueKey('sign-out')));
+      await tester.pumpAndSettle();
+      expect(cloud.inboxUnsubscribeCalls, 1);
+      expect(cloud.groupsUnsubscribeCalls, 1);
+      expect(cloud.inboxEventListeners, isEmpty);
+      expect(cloud.groupsChangeListeners, isEmpty);
+      expect(find.byKey(const ValueKey('auth-submit')), findsOneWidget);
+    });
+  });
+
+  group('Phase 3 Update checker', () {
+    testWidgets(
+      'Windows shows the update banner, dialog notes and launches the zip externally',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.appConfig = <String, String>{
+          'latest_version': 'v1.2.0',
+          'update_notes': 'Bug fixes and faster installs.',
+          'update_url_windows': 'https://example.com/modsync-windows-x64.zip',
+          'update_url_android_arm64': 'https://example.com/arm64.apk',
+          'update_url_android_armv7': 'https://example.com/armv7.apk',
+        };
+        final opened = <({Uri url, LaunchMode mode})>[];
+        final update = _updateServiceFor(
+          const AppRuntimeInfo(version: '1.0.0', isWindows: true),
+          opened: opened,
+        );
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(
+          tester,
+          cloud: cloud,
+          store: store,
+          updateService: update,
+        );
+
+        expect(cloud.fetchAppConfigCalls, 1);
+        expect(find.byKey(const ValueKey('update-banner')), findsOneWidget);
+        expect(find.text('Update Available: v1.2.0'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('update-open')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('update-dialog')), findsOneWidget);
+        expect(find.text('Bug fixes and faster installs.'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('update-download')));
+        await tester.pumpAndSettle();
+        expect(opened, hasLength(1));
+        expect(
+          opened.single.url.toString(),
+          'https://example.com/modsync-windows-x64.zip',
+        );
+        expect(opened.single.mode, LaunchMode.externalApplication);
+        expect(find.byKey(const ValueKey('update-dialog')), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('update-dismiss')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('update-banner')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Android with only armeabi-v7a downloads the armv7 APK; arm64 wins when both exist',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.appConfig = const <String, String>{
+          'latest_version': '1.5.0',
+          'update_notes': '',
+          'update_url_android_arm64': 'https://example.com/app-arm64.apk',
+          'update_url_android_armv7': 'https://example.com/app-armv7.apk',
+          'update_url_windows': 'https://example.com/modsync-windows.zip',
+        };
+        final opened = <({Uri url, LaunchMode mode})>[];
+        final update = _updateServiceFor(
+          const AppRuntimeInfo(
+            version: '1.0.0+1',
+            isAndroid: true,
+            supportedAbis: ['armeabi-v7a'],
+          ),
+          opened: opened,
+        );
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(
+          tester,
+          cloud: cloud,
+          store: store,
+          updateService: update,
+        );
+
+        expect(find.text('Update Available: v1.5.0'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('update-details')));
+        await tester.pumpAndSettle();
+        expect(find.text('No release notes were provided.'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('update-download')));
+        await tester.pumpAndSettle();
+        expect(
+          opened.single.url.toString(),
+          'https://example.com/app-armv7.apk',
+        );
+        expect(opened.single.mode, LaunchMode.externalApplication);
+      },
+    );
+
+    testWidgets(
+      'Startup update check fails silently offline; manual checks explain errors',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.fetchAppConfigError =
+            'Cannot reach the server. Check your internet connection.';
+        final update = _updateServiceFor(
+          const AppRuntimeInfo(version: '1.0.0', isWindows: true),
+        );
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(
+          tester,
+          cloud: cloud,
+          store: store,
+          updateService: update,
+        );
+
+        // Startup: silent failure, app still usable.
+        expect(find.byKey(const ValueKey('update-banner')), findsNothing);
+        expect(
+          find.textContaining('Could not check for updates'),
+          findsNothing,
+        );
+        expect(find.text('ModSync'), findsWidgets);
+
+        // Manual check: friendly error snackbar.
+        await tester.tap(find.byKey(const ValueKey('check-updates')));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Could not check for updates right now'),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        // No app_config rows yet.
+        cloud.fetchAppConfigError = null;
+        cloud.appConfig = const <String, String>{};
+        await tester.tap(find.byKey(const ValueKey('check-updates')));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('No update information is available right now.'),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        // Up to date.
+        cloud.appConfig = const <String, String>{'latest_version': '1.0.0'};
+        await tester.tap(find.byKey(const ValueKey('check-updates')));
+        await tester.pumpAndSettle();
+        expect(
+          find.text("You're on the latest version (v1.0.0)."),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        // Newer version but invalid download URL: no banner, clear error.
+        cloud.appConfig = const <String, String>{
+          'latest_version': '2.0.0',
+          'update_url_windows': 'ftp://example.com/app.zip',
+        };
+        await tester.tap(find.byKey(const ValueKey('check-updates')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('update-banner')), findsNothing);
+        expect(
+          find.textContaining('download link is missing or not valid'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets('A failed external launch shows a friendly download error', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      cloud.appConfig = const <String, String>{
+        'latest_version': '2.0.0',
+        'update_url_windows': 'https://example.com/modsync.zip',
+      };
+      final opened = <({Uri url, LaunchMode mode})>[];
+      final update = _updateServiceFor(
+        const AppRuntimeInfo(version: '1.0.0', isWindows: true),
+        opened: opened,
+        openResult: false,
+      );
+      final store = await _storeWith(const <ModProfile>[]);
+      await _pumpApp(tester, cloud: cloud, store: store, updateService: update);
+      expect(find.text('Update Available: v2.0.0'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('update-details')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('update-download')));
+      await tester.pumpAndSettle();
+      expect(opened, hasLength(1));
+      expect(
+        find.textContaining('Could not open the download link'),
+        findsOneWidget,
+      );
+    });
+  });
+}
