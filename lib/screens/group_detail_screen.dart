@@ -11,6 +11,8 @@ import '../models/lan_session.dart';
 import '../models/mod_profile.dart';
 import '../models/send_mod_prefill.dart';
 import '../services/android_tunnel_foreground_service.dart';
+import '../services/bore_client.dart';
+import '../services/bore_relay_store.dart';
 import '../services/cloud_service.dart';
 import '../services/folder_service.dart';
 import '../services/ignored_mods_store.dart';
@@ -18,6 +20,7 @@ import '../services/lan_tunnel_service.dart';
 import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
 import '../utils/auth_identity.dart';
+import '../utils/bore_relay.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
 import '../utils/lan_address.dart';
@@ -41,6 +44,8 @@ class GroupDetailScreen extends StatefulWidget {
     this.profiles,
     this.ignoredMods,
     this.tunnelService,
+    this.boreRelayStore,
+    this.relayProbe,
   });
 
   final CloudService cloud;
@@ -55,6 +60,12 @@ class GroupDetailScreen extends StatefulWidget {
 
   /// Test hook: replaces the built-in `bore` tunnel service.
   final LanTunnelService? tunnelService;
+
+  /// Test hook: replaces custom relay persistence.
+  final BoreRelayStore? boreRelayStore;
+
+  /// Test hook: replaces the TCP relay reachability probe.
+  final RelayProbe? relayProbe;
 
   @override
   State<GroupDetailScreen> createState() => _GroupDetailScreenState();
@@ -858,6 +869,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
       builder: (_) => _LanHostDialog(
         isAndroid: _isAndroidPlatform,
         profiles: widget.profiles,
+        cloud: widget.cloud,
+        relayStore: widget.boreRelayStore,
+        relayProbe: widget.relayProbe,
       ),
     );
     if (request == null || _disposed || !mounted) return;
@@ -878,7 +892,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     try {
       String address;
       if (usedBore) {
-        address = await _tunnel.start(port: request.borePort!);
+        address = await _tunnel.start(
+          request.borePort!,
+          relays: request.relays,
+        );
         startedBore = true;
         _hostingWithTunnel = true;
         if (_disposed || !mounted) {
@@ -2530,10 +2547,14 @@ class _LanStartRequest {
     this.mcVersion,
     this.loader,
     this.requiredMods = const <String>[],
+    this.relays = const <BoreRelay>[],
   });
 
   /// Local Minecraft LAN port for the built-in pure-Dart bore client.
   final int? borePort;
+
+  /// Relays to try in order for the built-in bore tunnel.
+  final List<BoreRelay> relays;
 
   /// Public `host:port` address for manual sharing (playit.gg / e4mc / ZeroTier).
   final String? manualAddress;
@@ -2548,10 +2569,19 @@ class _LanStartRequest {
 /// optional metadata/Required Mods from a local profile, plus a collapsible
 /// manual address fallback.
 class _LanHostDialog extends StatefulWidget {
-  const _LanHostDialog({required this.isAndroid, this.profiles});
+  const _LanHostDialog({
+    required this.isAndroid,
+    required this.cloud,
+    this.profiles,
+    this.relayStore,
+    this.relayProbe,
+  });
 
   final bool isAndroid;
+  final CloudService cloud;
   final ProfileStore? profiles;
+  final BoreRelayStore? relayStore;
+  final RelayProbe? relayProbe;
 
   @override
   State<_LanHostDialog> createState() => _LanHostDialogState();
@@ -2563,6 +2593,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   final TextEditingController _note = TextEditingController();
   final TextEditingController _mcVersion = TextEditingController();
   final TextEditingController _loader = TextEditingController();
+  final TextEditingController _relay = TextEditingController();
 
   String? _error;
   bool _loadingProfile = false;
@@ -2572,9 +2603,25 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   bool? _notificationGranted;
   String? _profileMessage;
 
+  // Relay Server section.
+  late final BoreRelayStore _relayStore;
+  late final RelayProbe _relayProbe;
+  BoreRelay _activeRelay = defaultBoreRelay;
+  List<BoreRelay> _resolvedRelays = const <BoreRelay>[defaultBoreRelay];
+  List<BoreRelay> _remoteRelays = const <BoreRelay>[];
+  bool _relayLoading = true;
+  bool _relayChecking = true;
+  bool _savingRelay = false;
+  RelayProbeResult? _relayResult;
+  int _probeSeq = 0;
+  String? _relayError;
+
   @override
   void initState() {
     super.initState();
+    _relayStore = widget.relayStore ?? BoreRelayStore();
+    _relayProbe = widget.relayProbe ?? ((relay) => probeRelay(relay));
+    unawaited(_initRelay());
     if (widget.isAndroid) {
       unawaited(_checkNotificationPermission());
     }
@@ -2595,7 +2642,120 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     _note.dispose();
     _mcVersion.dispose();
     _loader.dispose();
+    _relay.dispose();
     super.dispose();
+  }
+
+  Future<void> _initRelay() async {
+    BoreRelay? custom;
+    List<BoreRelay> remote = const <BoreRelay>[];
+    try {
+      custom = await _relayStore.load();
+    } catch (_) {
+      custom = null;
+    }
+    try {
+      remote = await widget.cloud.fetchConfiguredBoreRelays();
+    } catch (_) {
+      remote = const <BoreRelay>[];
+    }
+    if (!mounted) return;
+    final relays = resolveBoreRelays(customRelay: custom, remoteRelays: remote);
+    setState(() {
+      _remoteRelays = remote;
+      _resolvedRelays = relays;
+      _activeRelay = relays.first;
+      _relay.text = custom?.endpoint ?? '';
+      _relayLoading = false;
+    });
+    unawaited(_probeActiveRelay(relays.first));
+  }
+
+  Future<void> _probeActiveRelay(BoreRelay relay) async {
+    final seq = ++_probeSeq;
+    if (mounted) {
+      setState(() {
+        _relayChecking = true;
+        _relayResult = null;
+      });
+    }
+    RelayProbeResult result;
+    try {
+      result = await _relayProbe(relay);
+    } catch (error) {
+      result = RelayProbeResult(
+        relay: relay,
+        isReachable: false,
+        error: error.toString(),
+      );
+    }
+    if (!mounted || seq != _probeSeq) return;
+    setState(() {
+      _relayChecking = false;
+      _relayResult = result;
+    });
+  }
+
+  Future<void> _saveCustomRelay() async {
+    if (_savingRelay) return;
+    final raw = _relay.text;
+    final problem = validateBoreRelay(raw);
+    if (problem != null) {
+      setState(() => _relayError = problem);
+      return;
+    }
+    setState(() {
+      _savingRelay = true;
+      _relayError = null;
+    });
+    try {
+      final relay = await _relayStore.save(raw);
+      if (!mounted) return;
+      final relays = resolveBoreRelays(
+        customRelay: relay,
+        remoteRelays: _remoteRelays,
+      );
+      setState(() {
+        _savingRelay = false;
+        _resolvedRelays = relays;
+        _activeRelay = relays.first;
+        _relay.text = relay.endpoint;
+      });
+      unawaited(_probeActiveRelay(relays.first));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _savingRelay = false;
+        _relayError = 'Could not save the custom relay. Try again.';
+      });
+    }
+  }
+
+  Future<void> _resetRelayToDefault() async {
+    if (_savingRelay) return;
+    setState(() {
+      _savingRelay = true;
+      _relayError = null;
+    });
+    try {
+      await _relayStore.clear();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _savingRelay = false;
+        _relayError = 'Could not reset the relay. Try again.';
+      });
+      return;
+    }
+    if (!mounted) return;
+    final relays = resolveBoreRelays(remoteRelays: _remoteRelays);
+    setState(() {
+      _savingRelay = false;
+      _resolvedRelays = relays;
+      _activeRelay = relays.first;
+      _relay.clear();
+    });
+    unawaited(_probeActiveRelay(relays.first));
   }
 
   Future<void> _checkNotificationPermission() async {
@@ -2699,6 +2859,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
         for (final mod in _profileMods)
           if (_selectedMods.contains(mod)) mod,
       ]),
+      relays: _resolvedRelays,
     );
   }
 
@@ -2710,6 +2871,181 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     }
     final port = int.parse(_port.text.trim());
     Navigator.of(context).pop(_buildRequest(borePort: port));
+  }
+
+  String _relayStatusLabel() {
+    if (_relayLoading || _relayChecking) return 'Checking...';
+    final result = _relayResult;
+    if (result != null && result.isReachable) {
+      return 'Online (${result.latencyMs ?? 0} ms)';
+    }
+    return 'Offline / Unreachable';
+  }
+
+  Widget _buildRelaySection(ThemeData theme) {
+    final colors = theme.colorScheme;
+    final relayOffline =
+        !_relayLoading &&
+        !_relayChecking &&
+        _relayResult != null &&
+        !_relayResult!.isReachable;
+    final statusLabel = _relayStatusLabel();
+    final statusBg = _relayChecking || _relayLoading
+        ? colors.surfaceContainerHigh
+        : relayOffline
+        ? colors.errorContainer
+        : colors.tertiaryContainer;
+    final statusFg = _relayChecking || _relayLoading
+        ? colors.onSurfaceVariant
+        : relayOffline
+        ? colors.onErrorContainer
+        : colors.onTertiaryContainer;
+    final fallbacks = _resolvedRelays.skip(1).map((r) => r.endpoint).toList();
+    return Container(
+      key: const ValueKey('lan-relay-section'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.dns_outlined,
+                size: 16,
+                color: colors.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Relay Server',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                        letterSpacing: 0.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      _activeRelay.endpoint,
+                      key: const ValueKey('lan-relay-active'),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                key: const ValueKey('lan-relay-status'),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: statusBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  statusLabel,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: statusFg,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('lan-relay-recheck'),
+                tooltip: 'Recheck relay',
+                visualDensity: VisualDensity.compact,
+                onPressed: _relayLoading || _relayChecking || _savingRelay
+                    ? null
+                    : () => unawaited(_probeActiveRelay(_activeRelay)),
+                icon: const Icon(Icons.refresh, size: 18),
+              ),
+            ],
+          ),
+          if (relayOffline) ...[
+            const SizedBox(height: 6),
+            Container(
+              key: const ValueKey('lan-relay-offline-hint'),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: colors.errorContainer,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                'Relay looks offline. Try a custom relay below, or use "Or '
+                'share address manually" — playit.gg and ZeroTier work on all '
+                'Minecraft Java versions (including 1.12.2 / 1.16.4).',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onErrorContainer,
+                  height: 1.3,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('lan-relay-field'),
+                  controller: _relay,
+                  enabled: !_savingRelay,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => unawaited(_saveCustomRelay()),
+                  decoration: InputDecoration(
+                    labelText: 'Edit / Custom Relay',
+                    hintText: 'host:port',
+                    helperText:
+                        'Saved on this device; default is '
+                        '${defaultBoreRelay.endpoint}',
+                    helperMaxLines: 2,
+                    errorText: _relayError,
+                    errorMaxLines: 2,
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: FilledButton(
+                  key: const ValueKey('lan-relay-save'),
+                  onPressed: _savingRelay
+                      ? null
+                      : () => unawaited(_saveCustomRelay()),
+                  child: const Text('Save'),
+                ),
+              ),
+            ],
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              key: const ValueKey('lan-relay-reset'),
+              onPressed: _savingRelay
+                  ? null
+                  : () => unawaited(_resetRelayToDefault()),
+              child: const Text('Reset to default'),
+            ),
+          ),
+          if (fallbacks.isNotEmpty)
+            Text(
+              'Fallback relays: ${fallbacks.join(', ')}',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   void _submitManual() {
@@ -2805,6 +3141,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                 ),
               ),
             ],
+            const SizedBox(height: 10),
+            _buildRelaySection(theme),
             const SizedBox(height: 12),
             TextField(
               key: const ValueKey('lan-port-field'),

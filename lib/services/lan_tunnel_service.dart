@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
+import '../utils/bore_relay.dart';
 import 'android_tunnel_foreground_service.dart';
 import 'bore_client.dart';
 
@@ -31,8 +32,9 @@ class LanTunnelException implements Exception {
 /// Hosts a Minecraft LAN port through the pure-Dart `bore` TCP client on BOTH
 /// Android and Windows (no `bore.exe` process is spawned).
 ///
-/// * `start(port)` connects to `bore.pub:7835`, gets `<host>:<assignedPort>`
-///   and keeps forwarding player connections to `127.0.0.1:<port>`.
+/// * `start(port, relays: ...)` tries the configured relays in order
+///   (default `bore.pub:7835`), falling back automatically when a relay is
+///   unreachable, and returns `<relayHost>:<assignedPort>`.
 /// * On Android it starts a lightweight foreground service notification so the
 ///   OS keeps the tunnel alive while the user switches to Minecraft. If
 ///   notification permission is denied the tunnel still runs and
@@ -60,6 +62,7 @@ class LanTunnelService {
 
   BoreClient? _client;
   String? _address;
+  BoreRelay? _activeRelay;
   bool _starting = false;
   bool _running = false;
   int _generation = 0;
@@ -114,36 +117,53 @@ class LanTunnelService {
   /// The live `<host>:<port>` address once [start] succeeded.
   String? get address => _address;
 
+  /// The relay that accepted the active tunnel, or `null` while stopped.
+  BoreRelay? get activeRelay => _activeRelay;
+
   /// Whether the Android foreground notification is visible after [start]:
   /// `true` granted, `false` denied/unavailable, `null` on non-Android or
   /// before starting.
   bool? get foregroundServiceGranted => _foregroundServiceGranted;
 
-  BoreClient _createClient(int localPort) {
+  BoreClient _createClient(int localPort, BoreRelay relay) {
     final factory = _boreClientFactory;
     if (factory != null) {
       return factory(
         localPort: localPort,
-        host: host,
-        controlPort: controlPort,
+        host: relay.host,
+        controlPort: relay.port,
       );
     }
     return BoreClient(
       localPort: localPort,
-      host: host,
-      controlPort: controlPort,
+      host: relay.host,
+      controlPort: relay.port,
       handshakeTimeout: handshakeTimeout,
     );
   }
 
-  /// Starts the pure-Dart bore tunnel for [port] (1..65535) and returns the
-  /// assigned public address (`<host>:<assignedPort>`).
+  List<BoreRelay> _resolveStartRelays(List<BoreRelay>? relays) {
+    if (relays == null || relays.isEmpty) {
+      return <BoreRelay>[BoreRelay(host: host, port: controlPort)];
+    }
+    final unique = <BoreRelay>[];
+    final seen = <String>{};
+    for (final relay in relays) {
+      if (seen.add(relay.endpoint.toLowerCase())) unique.add(relay);
+    }
+    return unique;
+  }
+
+  /// Starts the pure-Dart bore tunnel for [localPort] (1..65535) and returns
+  /// the assigned public address (`<relayHost>:<assignedPort>`).
   ///
-  /// Guards against concurrent starts; throws [LanTunnelException] with a
-  /// friendly message when the server is unreachable, rejects the handshake or
-  /// the tunnel is stopped mid-start.
-  Future<String> start({required int port}) async {
-    if (port < 1 || port > 65535) {
+  /// [relays] is tried in order; unreachable/refused/timed-out relays are
+  /// skipped automatically (each relay is attempted at most once) until one
+  /// succeeds. Calling [stop] mid-handshake cancels immediately without trying
+  /// the remaining relays. When every relay fails, throws [LanTunnelException]
+  /// listing the tried endpoints plus the manual fallback hint.
+  Future<String> start(int localPort, {List<BoreRelay>? relays}) async {
+    if (localPort < 1 || localPort > 65535) {
       throw const LanTunnelException('The port must be between 1 and 65535.');
     }
     if (_starting || _running || _client != null) {
@@ -155,64 +175,137 @@ class LanTunnelService {
     _starting = true;
     final generation = ++_generation;
     _foregroundServiceGranted = null;
-    final client = _createClient(port);
-    _client = client;
+    _activeRelay = null;
+    final candidates = _resolveStartRelays(relays);
     _runningServices.add(this);
+    final tried = <String>[];
+    String? lastError;
 
-    try {
-      final assigned = await client.start(
-        onUnexpectedDisconnect: (reason) {
-          _handleClientUnexpectedDisconnect(client, generation, reason);
-        },
-      );
-      if (generation != _generation || !_starting || _client != client) {
-        try {
-          await client.stop();
-        } catch (_) {}
-        await _stopForegroundService();
+    for (final relay in candidates) {
+      if (generation != _generation || !_starting) {
+        _resetStateAfterStop(generation);
         throw const LanTunnelException('Tunnel stopped.');
       }
-      _address = assigned;
-      _running = true;
-      _starting = false;
-
-      bool? granted;
-      final startHook = _foregroundServiceStart;
-      if (startHook != null) {
-        try {
-          granted = await startHook(assigned);
-        } catch (_) {
-          granted = false;
-        }
-      } else if (Platform.isAndroid) {
-        granted = await AndroidTunnelForegroundService.start(assigned);
-      }
-      if (generation != _generation || _client != client) {
-        try {
-          await client.stop();
-        } catch (_) {}
-        await _stopForegroundService();
-        throw const LanTunnelException('Tunnel stopped.');
-      }
-      _foregroundServiceGranted = granted;
-      return assigned;
-    } catch (error) {
-      if (_client == client) {
-        _client = null;
-        _running = false;
-        _starting = false;
-        _address = null;
-        _foregroundServiceGranted = null;
-        _runningServices.remove(this);
-      }
+      final client = _createClient(localPort, relay);
+      _client = client;
+      tried.add(relay.endpoint);
       try {
-        await client.stop();
-      } catch (_) {}
-      await _stopForegroundService();
-      if (error is LanTunnelException) rethrow;
-      if (error is BoreException) throw LanTunnelException(error.message);
-      throw LanTunnelException('Could not start the bore tunnel: $error');
+        final assigned = await client.start(
+          onUnexpectedDisconnect: (reason) {
+            _handleClientUnexpectedDisconnect(client, generation, reason);
+          },
+        );
+        if (generation != _generation || !_starting || _client != client) {
+          try {
+            await client.stop();
+          } catch (_) {}
+          await _stopForegroundService();
+          if (_client == client) {
+            _client = null;
+            _running = false;
+            _starting = false;
+            _address = null;
+            _activeRelay = null;
+            _foregroundServiceGranted = null;
+            _runningServices.remove(this);
+          }
+          throw const LanTunnelException('Tunnel stopped.');
+        }
+        _activeRelay = relay;
+        _address = assigned;
+        _running = true;
+        _starting = false;
+
+        bool? granted;
+        final startHook = _foregroundServiceStart;
+        if (startHook != null) {
+          try {
+            granted = await startHook(assigned);
+          } catch (_) {
+            granted = false;
+          }
+        } else if (Platform.isAndroid) {
+          granted = await AndroidTunnelForegroundService.start(assigned);
+        }
+        if (generation != _generation || _client != client) {
+          try {
+            await client.stop();
+          } catch (_) {}
+          await _stopForegroundService();
+          throw const LanTunnelException('Tunnel stopped.');
+        }
+        _foregroundServiceGranted = granted;
+        return assigned;
+      } catch (error) {
+        if (_client == client) {
+          _client = null;
+          _running = false;
+          _address = null;
+          _activeRelay = null;
+          _foregroundServiceGranted = null;
+        }
+        try {
+          await client.stop();
+        } catch (_) {}
+        await _stopForegroundService();
+
+        final stopped = generation != _generation || !_starting;
+        if (stopped) {
+          _starting = false;
+          _running = false;
+          _address = null;
+          _activeRelay = null;
+          _foregroundServiceGranted = null;
+          _runningServices.remove(this);
+          throw const LanTunnelException('Tunnel stopped.');
+        }
+        if (error is LanTunnelException) {
+          lastError = error.message;
+        } else if (error is BoreException) {
+          lastError = error.message;
+        } else {
+          lastError = 'Could not start the bore tunnel: $error';
+        }
+        // Fall through to the next configured relay (each tried once).
+      }
     }
+
+    _client = null;
+    _running = false;
+    _starting = false;
+    _address = null;
+    _activeRelay = null;
+    _foregroundServiceGranted = null;
+    _runningServices.remove(this);
+    throw LanTunnelException(_allRelaysFailedMessage(tried, lastError));
+  }
+
+  void _resetStateAfterStop(int generation) {
+    if (generation != _generation) return;
+    _client = null;
+    _running = false;
+    _starting = false;
+    _address = null;
+    _activeRelay = null;
+    _foregroundServiceGranted = null;
+    _runningServices.remove(this);
+  }
+
+  String _allRelaysFailedMessage(List<String> tried, String? lastError) {
+    final endpoints = tried.isEmpty
+        ? defaultBoreRelay.endpoint
+        : tried.join(', ');
+    final buffer = StringBuffer('Could not reach $endpoints. ');
+    final detail = lastError?.trim();
+    if (detail != null && detail.isNotEmpty) {
+      buffer.write('Last error: $detail. ');
+    }
+    buffer.write(
+      'Check your internet connection or firewall, pick a custom relay, or use '
+      'Or share address manually: playit.gg and ZeroTier work on all Minecraft '
+      'Java versions (including 1.12.2 / 1.16.4); e4mc works on newer versions.',
+    );
+    return buffer.toString();
   }
 
   void _handleClientUnexpectedDisconnect(
@@ -226,6 +319,7 @@ class LanTunnelService {
     _running = false;
     _starting = false;
     _address = null;
+    _activeRelay = null;
     _foregroundServiceGranted = null;
     _runningServices.remove(this);
     unawaited(_cleanupAfterUnexpectedDisconnect(client, reason));
@@ -271,6 +365,7 @@ class LanTunnelService {
     _running = false;
     _starting = false;
     _address = null;
+    _activeRelay = null;
     _foregroundServiceGranted = null;
     _runningServices.remove(this);
     if (client != null) {

@@ -3,6 +3,76 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../utils/bore_relay.dart';
+
+/// Result of a lightweight TCP reachability probe against a bore relay.
+class RelayProbeResult {
+  const RelayProbeResult({
+    required this.relay,
+    required this.isReachable,
+    this.latencyMs,
+    this.error,
+  });
+
+  final BoreRelay relay;
+  final bool isReachable;
+  final int? latencyMs;
+  final String? error;
+}
+
+/// Injectable probe used by the Host LAN dialog.
+typedef RelayProbe = Future<RelayProbeResult> Function(BoreRelay relay);
+
+/// Checks whether [relay] accepts TCP connections with a short timeout.
+///
+/// Opens a socket, immediately closes it and reports reachability plus the
+/// connect latency in milliseconds. Never throws: failures are returned in
+/// [RelayProbeResult.error].
+Future<RelayProbeResult> probeRelay(
+  BoreRelay relay, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final stopwatch = Stopwatch()..start();
+  Socket? socket;
+  try {
+    socket = await Socket.connect(relay.host, relay.port, timeout: timeout);
+    stopwatch.stop();
+    return RelayProbeResult(
+      relay: relay,
+      isReachable: true,
+      latencyMs: stopwatch.elapsedMilliseconds,
+    );
+  } on TimeoutException {
+    stopwatch.stop();
+    return RelayProbeResult(
+      relay: relay,
+      isReachable: false,
+      error: 'connection timed out',
+    );
+  } on SocketException catch (error) {
+    stopwatch.stop();
+    final message = error.message.trim();
+    return RelayProbeResult(
+      relay: relay,
+      isReachable: false,
+      error: message.isEmpty ? error.toString() : message,
+    );
+  } catch (error) {
+    stopwatch.stop();
+    return RelayProbeResult(
+      relay: relay,
+      isReachable: false,
+      error: error.toString(),
+    );
+  } finally {
+    try {
+      socket?.destroy();
+    } catch (_) {
+      // Best effort only.
+    }
+  }
+}
+
 /// A user-facing failure from the built-in [BoreClient].
 class BoreException implements Exception {
   const BoreException(this.message);
@@ -312,7 +382,7 @@ class BoreClient {
       }
       return;
     }
-    final assigned = '$host:$assignedPort';
+    final assigned = formatBoreHostPort(host, assignedPort);
     _address = assigned;
     _running = true;
     final handshake = _handshakeCompleter;

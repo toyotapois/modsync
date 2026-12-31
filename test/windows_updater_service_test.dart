@@ -443,7 +443,7 @@ void main() {
           foregroundServiceStart: (_) async => true,
           foregroundServiceStop: () async {},
         );
-        expect(await service.start(port: 25565), 'bore.pub:34567');
+        expect(await service.start(25565), 'bore.pub:34567');
         expect(LanTunnelService.hasActiveTunnels, isTrue);
 
         var hookCalls = 0;

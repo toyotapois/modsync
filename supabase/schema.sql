@@ -1,9 +1,10 @@
 -- ============================================================================
--- ModSync - Supabase schema for Phase 6 v1.3.0 (extends LAN Session Sharing
--- with optional mc_version / loader and required_mods jsonb array, plus the
--- Phase 5 lan_sessions table/RLS/Realtime, Phase 4 users_profile trigger,
--- invite_code hardening + backfill + generator, history-cleanup delete policy
--- and everything from Phases 2-3).
+-- ModSync - Supabase schema for Phase 7 v1.3.1 (adds the optional app_config
+-- `bore_relays` list for resilient bore fallback on top of Phase 6's pure Dart
+-- bore hosting, Android foreground service, Required Mods metadata
+-- mc_version / loader / required_mods, Phase 5 lan_sessions table/RLS/Realtime,
+-- Phase 4 users_profile trigger, invite_code hardening + backfill + generator,
+-- history-cleanup delete policy and everything from Phases 2-3).
 -- NON-DESTRUCTIVE + IDEMPOTENT: safe to run on a fresh project or on top of
 -- an existing Phase 2/3/4/5 database. The public user table is always
 -- `public.users_profile` (there is no separate profiles table).
@@ -309,14 +310,22 @@ end $$;
 insert into public.app_config (key, value)
 values
   ('invite_code', 'MODSYNC'),
-  ('latest_version', '1.3.0'),
-  ('update_notes', 'Phase 6: pure Dart bore hosting on Android and Windows, Android tunnel notification, Required Mods check.'),
+  ('latest_version', '1.3.1'),
+  ('update_notes', 'Phase 7: resilient bore relay fallback, custom relay override, relay reachability status, manual fallback guidance for older Minecraft Java versions.'),
   ('update_url_android_arm64',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-arm64-v8a-release.apk'),
   ('update_url_android_armv7',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-armeabi-v7a-release.apk'),
   ('update_url_windows',
    'https://github.com/toyotapois/modsync/releases/latest/download/modsync-windows-x64.zip')
+on conflict (key) do nothing;
+
+-- Phase 7 (v1.3.1): optional bore relay fallback list. Comma- or
+-- newline-separated `host:port` endpoints tried in order after the user's
+-- custom relay (if any) and before the built-in bore.pub:7835 default. Invalid
+-- entries are skipped by the app; the row is optional and idempotent.
+insert into public.app_config (key, value)
+values ('bore_relays', 'bore.pub:7835')
 on conflict (key) do nothing;
 
 -- ---------------------------------------------------------------------------

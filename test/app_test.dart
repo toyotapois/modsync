@@ -15,6 +15,7 @@ import 'package:modsync/models/send_mod_prefill.dart';
 import 'package:modsync/screens/group_detail_screen.dart';
 import 'package:modsync/screens/inbox_screen.dart';
 import 'package:modsync/services/bore_client.dart';
+import 'package:modsync/services/bore_relay_store.dart';
 import 'package:modsync/services/cloud_service.dart';
 import 'package:modsync/services/ignored_mods_store.dart';
 import 'package:modsync/services/lan_tunnel_service.dart';
@@ -25,6 +26,7 @@ import 'package:modsync/services/windows_updater_service.dart';
 import 'package:modsync/theme.dart';
 import 'package:modsync/utils/app_update.dart';
 import 'package:modsync/utils/auth_identity.dart';
+import 'package:modsync/utils/bore_relay.dart';
 import 'package:modsync/utils/cloud_errors.dart';
 import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
@@ -446,6 +448,15 @@ class FakeCloudService extends CloudService {
     return Map<String, String>.of(appConfig);
   }
 
+  List<BoreRelay> configuredBoreRelays = const <BoreRelay>[];
+  int fetchConfiguredBoreRelaysCalls = 0;
+
+  @override
+  Future<List<BoreRelay>> fetchConfiguredBoreRelays() async {
+    fetchConfiguredBoreRelaysCalls++;
+    return List<BoreRelay>.of(configuredBoreRelays);
+  }
+
   @override
   RealtimeSubscription subscribeToInbox({
     required void Function(RecipientRealtimeEvent event) onEvent,
@@ -821,6 +832,8 @@ Future<void> _pumpGroupDetail(
   ProfileStore? profiles,
   IgnoredModsStore? ignoredMods,
   LanTunnelService? tunnelService,
+  BoreRelayStore? boreRelayStore,
+  RelayProbe? relayProbe,
   Future<void> Function(String groupId, {SendModPrefill? prefill})? onSendMod,
   bool settle = true,
 }) async {
@@ -839,6 +852,14 @@ Future<void> _pumpGroupDetail(
         ignoredMods: ignoredMods,
         onSendMod: onSendMod ?? (_, {prefill}) async {},
         tunnelService: tunnelService,
+        boreRelayStore: boreRelayStore,
+        relayProbe:
+            relayProbe ??
+            (relay) async => RelayProbeResult(
+              relay: relay,
+              isReachable: true,
+              latencyMs: 42,
+            ),
       ),
     ),
   );
@@ -3873,6 +3894,130 @@ void main() {
     );
 
     testWidgets(
+      'Host LAN dialog shows relay status, saves/resets custom relay and keeps manual share usable offline',
+      (tester) async {
+        SharedPreferencesAsyncPlatform.instance =
+            InMemorySharedPreferencesAsync.empty();
+        final prefs = SharedPreferencesAsync();
+        final relayStore = BoreRelayStore(preferences: prefs);
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        cloud.configuredBoreRelays = const <BoreRelay>[
+          BoreRelay(host: 'remote.example.com', port: 7000),
+        ];
+        var online = true;
+        final probed = <BoreRelay>[];
+        Future<RelayProbeResult> fakeProbe(BoreRelay relay) async {
+          probed.add(relay);
+          if (online) {
+            return RelayProbeResult(
+              relay: relay,
+              isReachable: true,
+              latencyMs: 120,
+            );
+          }
+          return RelayProbeResult(
+            relay: relay,
+            isReachable: false,
+            error: 'connection refused',
+          );
+        }
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          boreRelayStore: relayStore,
+          relayProbe: fakeProbe,
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Relay Server'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-relay-active')), findsOneWidget);
+        expect(
+          tester
+              .widget<Text>(find.byKey(const ValueKey('lan-relay-active')))
+              .data,
+          'remote.example.com:7000',
+        );
+        expect(find.text('Online (120 ms)'), findsOneWidget);
+        expect(
+          probed.last,
+          const BoreRelay(host: 'remote.example.com', port: 7000),
+        );
+
+        // Invalid custom relay stays inline and is not persisted.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-relay-field')),
+          'http://bad.example.com:7835',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-relay-save')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Enter only host:port'), findsOneWidget);
+        expect(await relayStore.load(), isNull);
+
+        // Saving a valid custom relay overrides the remote list and persists.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-relay-field')),
+          '  tcp://Relay.Example.com:9000 ',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-relay-save')));
+        await _settleIo(tester);
+        expect((await relayStore.load())?.endpoint, 'relay.example.com:9000');
+        expect(
+          tester
+              .widget<Text>(find.byKey(const ValueKey('lan-relay-active')))
+              .data,
+          'relay.example.com:9000',
+        );
+        expect(
+          probed.last,
+          const BoreRelay(host: 'relay.example.com', port: 9000),
+        );
+
+        // Recheck can report offline and shows the manual fallback hint without
+        // blocking manual address entry.
+        online = false;
+        await tester.tap(find.byKey(const ValueKey('lan-relay-recheck')));
+        await tester.pumpAndSettle();
+        expect(find.text('Offline / Unreachable'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-relay-offline-hint')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('playit.gg and ZeroTier'), findsOneWidget);
+        expect(find.textContaining('1.12.2 / 1.16.4'), findsOneWidget);
+
+        // Reset to default clears the override and falls back to remote list.
+        await tester.tap(find.byKey(const ValueKey('lan-relay-reset')));
+        await _settleIo(tester);
+        expect(await relayStore.load(), isNull);
+        expect(
+          tester
+              .widget<Text>(find.byKey(const ValueKey('lan-relay-active')))
+              .data,
+          'remote.example.com:7000',
+        );
+
+        await tester.tap(find.text('Or share address manually'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-manual-address-field')),
+          'manual.example.net:25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
+        await tester.pumpAndSettle();
+        expect(
+          cloud.startedLanSessions.single.address,
+          'manual.example.net:25565',
+        );
+        expect(find.byKey(const ValueKey('lan-address')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
       'Host LAN dialog loads profile mods into Required Mods and starts with toggled selection',
       (tester) async {
         final cloud = FakeCloudService();
@@ -4223,6 +4368,13 @@ void main() {
         );
         await tester.tap(find.byKey(const ValueKey('lan-disable-selected')));
         await tester.pump();
+        final disabledExtra = File('${dir.path}${sep}extra1.jar.disabled');
+        for (var i = 0; i < 300 && !disabledExtra.existsSync(); i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
         await _settleIo(tester);
 
         expect(

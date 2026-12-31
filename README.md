@@ -1,43 +1,68 @@
-# ModSync — Phase 6 (v1.3.0)
+# ModSync — Phase 7 (v1.3.1)
 
 A lightweight, cross-platform Flutter app (**Android + Windows, one codebase**)
 for sharing Minecraft mod `.jar` files with friends through Supabase. The UI is
 entirely in English, flat Material 3, with no blurs, custom animations or
 third-party state-management packages.
 
-Phase 6 (v1.3.0+4) upgrades **LAN Session Sharing** with:
+Phase 7 (v1.3.1+5) makes built-in `bore` LAN hosting resilient when
+`bore.pub:7835` is unavailable:
 
-- a **pure Dart `bore` TCP tunnel client** (`lib/services/bore_client.dart`)
-  that hosts natively on **BOTH Android and Windows** — no `bore.exe`, no
-  native plugin, only `dart:io` sockets (`Socket`, `dart:convert`,
-  `dart:async`);
-- a lightweight **Android Foreground Service** (`TunnelForegroundService.kt`
-  + `MethodChannel("modsync/tunnel_service")`) that keeps the tunnel alive
-  while Minecraft is open, with a graceful `POST_NOTIFICATIONS` request and a
-  battery-optimization note when notifications are denied;
-- optional **Required Mods** metadata on LAN sessions
-  (`mc_version`, `loader`, `required_mods`) so friends can compare against a
-  local profile and immediately see **Ready** or **Missing X / Disabled Y**,
-  with **Copy Missing** and per-mod badges before joining;
-- **smart mod-prep actions** in the active card: **Enable Disabled (N)** renames
-  matching `.jar.disabled` files back to `.jar` through `FolderService`, an
-  **Extras (M)** list lets friends temporarily **Disable Selected** non-required
-  enabled mods, and **Ignore always (Client-side)** saves a mod locally
-  (`shared_preferences` key `modsync.client_side_ignored_mods`, case-insensitive)
-  so it is hidden from future Extras warnings with a manage/unignore dialog;
-- **Request Missing** sends a lightweight `lan_mod_request` Realtime broadcast
-  (`requester_id`, `requester_name`, `missing_mods`) to the host's screen, which
-  shows `@<name> needs N mods to join LAN: a.jar, b.jar` with **Send Missing
-  Mods** opening the existing Batch Send form prefilled with matching jars from
-  the host's profile and targeting the requester (no extra database table).
+- **automatic multi-relay fallback** — the tunnel tries relays in order and
+  skips unreachable/refused/timed-out relays (each tried at most once), with
+  the active relay tracked so **Stop Hosting** and the Android foreground
+  notification show the real `<relayHost>:<assignedPort>`;
+- **server-configured relays** — optional `app_config.bore_relays` (comma- or
+  newline-separated `host:port`), read gracefully via
+  `CloudService.fetchConfiguredBoreRelays()` so a missing row or network error
+  never breaks hosting; no unverified third-party relay is hardcoded (default
+  stays `bore.pub:7835`);
+- **custom relay override** — a **Relay Server** section in the Host LAN dialog
+  with a live status badge (`Checking...` / `Online (120 ms)` /
+  `Offline / Unreachable`), **Recheck**, inline-validated `host:port` input
+  (**Save** / **Reset to default**), persisted locally under
+  `modsync.custom_bore_relay` (`BoreRelayStore`). Resolution order is custom
+  relay → remote `bore_relays` → `bore.pub:7835`;
+- **reachability probe** — `probeRelay()` opens and immediately closes a TCP
+  socket (3 s default timeout) and reports `RelayProbeResult(relay,
+  isReachable, latencyMs, error)`;
+- **clearer fallback guidance for older Minecraft Java versions** — when every
+  relay fails or the relay status is offline, the UI and tunnel error point to a
+  custom relay or **Or share address manually**: `playit.gg` and `ZeroTier`
+  work on all Minecraft Java versions (including `1.12.2` / `1.16.4`), while
+  `e4mc` covers newer versions, and manual address sharing is never blocked by
+  relay status.
+
+Phase 6 delivered the **pure Dart `bore` TCP tunnel client** (`lib/services/bore_client.dart`)
+that hosts natively on **BOTH Android and Windows** — no `bore.exe`, no native
+plugin, only `dart:io` sockets (`Socket`, `dart:convert`, `dart:async`); the
+lightweight **Android Foreground Service** (`TunnelForegroundService.kt` +
+`MethodChannel("modsync/tunnel_service")`) that keeps the tunnel alive while
+Minecraft is open, with a graceful `POST_NOTIFICATIONS` request and a
+battery-optimization note when notifications are denied; optional **Required
+Mods** metadata on LAN sessions (`mc_version`, `loader`, `required_mods`) so
+friends can compare against a local profile and immediately see **Ready** or
+**Missing X / Disabled Y**, with **Copy Missing** and per-mod badges before
+joining; **smart mod-prep actions** in the active card: **Enable Disabled (N)**
+renames matching `.jar.disabled` files back to `.jar` through `FolderService`,
+an **Extras (M)** list lets friends temporarily **Disable Selected** non-required
+enabled mods, and **Ignore always (Client-side)** saves a mod locally
+(`shared_preferences` key `modsync.client_side_ignored_mods`, case-insensitive)
+so it is hidden from future Extras warnings with a manage/unignore dialog; and
+**Request Missing** sends a lightweight `lan_mod_request` Realtime broadcast
+(`requester_id`, `requester_name`, `missing_mods`) to the host's screen, which
+shows `@<name> needs N mods to join LAN: a.jar, b.jar` with **Send Missing
+Mods** opening the existing Batch Send form prefilled with matching jars from
+the host's profile and targeting the requester (no extra database table).
 
 The LAN Session card stays in Group Detail: hosts start the built-in tunnel
-(LAN port + **Start Tunnel**) on Android or Windows, or share a manual
-`playit.gg` / `e4mc` / ZeroTier address (`host:port`) through the collapsible
-fallback section. Everyone in the group sees the live `bore.pub:<port>` address
-instantly through Supabase Realtime, with **Copy IP** and host/owner-only
-**Stop Hosting**. `public.lan_sessions` keeps its existing member/host/owner
-RLS policies, `replica identity full` and Realtime publication.
+(LAN port + **Start Tunnel**) on Android or Windows through the resolved relay
+list, or share a manual `playit.gg` / `e4mc` / ZeroTier address (`host:port`)
+through the collapsible fallback section. Everyone in the group sees the live
+`host:port` address instantly through Supabase Realtime, with **Copy IP** and
+host/owner-only **Stop Hosting**. `public.lan_sessions` keeps its existing
+member/host/owner RLS policies, `replica identity full` and Realtime
+publication.
 
 Phase 5 delivered the original LAN Session Sharing card + `lan_sessions` table.
 Phase 4 delivered **release keystore signing** (env vars / `key.properties`
@@ -76,7 +101,7 @@ Actions workflow that builds all three release artifacts.
 | **Delete Group** | Only the owner (`created_by == current user`) sees **Delete Group**. A confirmation explains that the group and its memberships are permanently deleted, and that shared mod history stays in the database but is no longer linked to any group (`on delete set null`). On confirm the group is deleted (memberships cascade), Realtime is detached first, the app pops back to Groups, refreshes and shows `Deleted group "<name>".`. |
 | **Send Mod** | `.jar` only, non-empty, max **50 MB per file** (checked when picking and again before upload; oversized files show a friendly snackbar + inline message and are never uploaded). Pick **multiple `.jar` files** at once (Android `pickFiles`, desktop multi-select, multi-file drag-and-drop) **or use a whole local Profile** (adds every enabled `.jar`, skips `.jar.disabled`, prefills loader + MC version). Files upload **sequentially** with `Uploading 2/5...` progress and disabled controls; failed files stay selected for retry and successful ones are removed. Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives each mod; never the sender) or a single **username**. Each file uploads to `mods/<transfer_id>/<file_name>` with its own `mod_transfers` + `pending` `mod_recipients` rows (the same rows as a single send). Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
 | **History** | AppBar history button opens **Transfer History**: recent sent and received transfers with **Accepted** / **Rejected** / **Pending** badges, sender/recipient (`Sent to @carol · Group` / `Received from @bob`), file name, size, date, loader and MC version. **Clear Old History** (with confirmation) removes only completed records older than 7 days for the current user: own answered `mod_recipients` rows (RLS-protected) and old sent transfers with no pending recipients (Storage object removed first). Pending transfers and anything newer stay. |
-| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with **LAN Port** (1..65535), optional note (max 80 chars), optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips), and **Start Tunnel** — enabled on **both Android and Windows** using the pure-Dart `bore` client. A collapsible **Or share address manually** section (`playit.gg` / `e4mc` / ZeroTier) stays available. On Android the dialog also shows a battery-optimization tip (more prominent when notifications are denied), and starting the tunnel asks for `POST_NOTIFICATIONS` gracefully on Android 13+ and runs a foreground service notification (`ModSync Tunnel active` / `<address>`). While starting, the card shows a spinner + `Starting bore tunnel...` with buttons disabled. **Active session:** live `host:port` in selectable monospace text, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
+| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with a compact **Relay Server** section (active `host:port`, **Checking...** / **Online (ms)** / **Offline / Unreachable** badge, **Recheck**, custom relay `host:port` field with inline validation, **Save**, **Reset to default**, offline hint pointing to a custom relay or manual sharing), **LAN Port** (1..65535), optional note (max 80 chars), optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips), and **Start Tunnel** — enabled on **both Android and Windows** using the pure-Dart `bore` client with automatic relay fallback. A collapsible **Or share address manually** section (`playit.gg` / `e4mc` / ZeroTier) stays available; `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4. On Android the dialog also shows a battery-optimization tip (more prominent when notifications are denied), and starting the tunnel asks for `POST_NOTIFICATIONS` gracefully on Android 13+ and runs a foreground service notification (`ModSync Tunnel active` / `<address>`). While starting, the card shows a spinner + `Starting bore tunnel...` with buttons disabled. **Active session:** live `host:port` in selectable monospace text, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
 
 > **Backend:** apply `supabase/schema.sql` in the Supabase SQL Editor. It is
 > **non-destructive and idempotent**: the drop-table block at the top stays
@@ -100,10 +125,11 @@ lib/
     folder_service.dart      # Phase 1 engine (unchanged): SAF vs dart:io incl. toggleEnabled()
     profile_store.dart       # Local profiles (ChangeNotifier + shared_preferences)
     ignored_mods_store.dart  # Local case-insensitive Client-side ignored mods (ChangeNotifier + prefs)
-    cloud_service.dart       # Auth / tables / Storage / Realtime / history / LAN sessions / mod requests / app_config
-    bore_client.dart         # Pure Dart bore protocol client (TCP control + raw proxy piping, no bore.exe)
+    cloud_service.dart       # Auth / tables / Storage / Realtime / history / LAN sessions / mod requests / app_config + bore_relays
+    bore_client.dart         # Pure Dart bore protocol client + probeRelay (TCP control + raw proxy piping, no bore.exe)
+    bore_relay_store.dart    # Local custom relay persistence (modsync.custom_bore_relay)
     android_tunnel_foreground_service.dart # MethodChannel("modsync/tunnel_service") Dart wrapper
-    lan_tunnel_service.dart  # Hosts pure-Dart tunnels on Android + Windows, FGS hook, static stopAllActive
+    lan_tunnel_service.dart  # Hosts pure-Dart tunnels on Android + Windows with relay fallback, activeRelay, FGS hook, static stopAllActive
     inbox_controller.dart    # Shared Inbox list + pending badge count (+ Realtime debounce refresh)
     inbox_actions.dart       # Shared Accept/Reject install, conflict dialog, create-profile, picker, cleanup
     live_popup_queue.dart    # Dedupe (seen recipient row ids) + serial non-stacking popup queue
@@ -115,6 +141,7 @@ lib/
     history.dart             # Pure 7-day retention helpers (cutoff, sort, old completed entries)
     ids.dart                 # UUID v4, invite code generation/normalization/validation
     lan_address.dart         # parseBoreAddress, validateLanPort, validateManualLanAddress, Required Mods sanitize/compare
+    bore_relay.dart          # BoreRelay model, parseBoreRelay/list, validateBoreRelay, resolveBoreRelays, defaultBoreRelay
   screens/
     auth_screen.dart         # Sign In / Sign Up (invite code only on Sign Up)
     home_shell.dart          # Header (history, updates, sign out), nav, update banner, popup host
@@ -145,10 +172,10 @@ supabase/
 test/
   folder_service_test.dart   # Phase 1 helpers + Windows file-system backend (17 tests)
   models_and_utils_test.dart # IDs/invite validation, auth identity, formatting, profiles, history helpers, errors
-  app_test.dart              # Phase 2-6 widget flows against an in-memory fake cloud
+  app_test.dart              # Phase 2-7 widget flows against an in-memory fake cloud
   app_update_test.dart       # Semver, ABI URL selection, resolveAppUpdate, popup queue
-  bore_client_test.dart      # Pure-Dart bore client against local mock ServerSocket (framing, piping, stop)
-  lan_session_test.dart      # Validators, LanSession model, Required Mods sanitize/compare + extras, ignored store, LanTunnelService
+  bore_client_test.dart      # Pure-Dart bore client + relay probe/fallback against local mock sockets (framing, piping, stop)
+  lan_session_test.dart      # Validators, LanSession model, Required Mods sanitize/compare + extras, ignored store, relay parsing/store, LanTunnelService
   windows_updater_service_test.dart # Windows self-updater root/script/guard/pipeline + LAN exit hooks
   release_signing_test.dart  # Gradle signing/env fallback, .gitignore, CI JDK 21 + secrets, SQL + Android FGS
 .github/
@@ -166,7 +193,7 @@ android/, windows/           # Platform runners (app title/branding: ModSync; Ko
 | [`file_selector`](https://pub.dev/packages/file_selector) | `^1.1.0` | Native Windows directory picker and `.jar` file picker. |
 | [`shared_preferences`](https://pub.dev/packages/shared_preferences) | `^2.5.6` | Local profiles JSON list. |
 | [`path`](https://pub.dev/packages/path) | `^1.9.1` | Cross-platform path helpers. |
-| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.3.0+4`) for the update checker. |
+| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.3.1+5`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
 | [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL with `LaunchMode.externalApplication`. |
 | [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
@@ -184,8 +211,10 @@ minimal native Kotlin foreground service (`TunnelForegroundService.kt`) is
 registered directly in `MainActivity.kt` through the existing Flutter embedding
 (`MethodChannel("modsync/tunnel_service")`), so there is no new dependency. The
 pure Dart tunnel forwards **Minecraft Java Edition TCP** connections only;
-manual `playit.gg` / `e4mc` / ZeroTier addresses remain available as a fallback
-on every platform.
+relay fallback uses only `dart:io` sockets, `shared_preferences` and the
+existing Supabase client. Manual `playit.gg` / `e4mc` / ZeroTier addresses
+remain available as a fallback on every platform (`playit.gg` and ZeroTier work
+on older Minecraft Java versions too, including 1.12.2 / 1.16.4).
 
 ## App icon (build-time pipeline)
 
@@ -260,7 +289,16 @@ The client credentials live in `lib/config.dart`: the project URL
      (idempotent; duplicate-object errors are swallowed). The client
      subscribes with a `group_id = <group>` filter and handles INSERT, UPDATE
      (including `is_active = false`) and DELETE events.
-   - Seeds `latest_version = 1.3.0` for fresh databases only.
+   - Seeds `latest_version = 1.3.1` and Phase 7 update notes for fresh
+     databases only.
+   - **Phase 7 (v1.3.1) optional `bore_relays` seed:** adds
+     `('bore_relays', 'bore.pub:7835')` with `on conflict (key) do nothing`.
+     The value is a comma- or newline-separated list of `host:port` relays
+     tried in order by the built-in tunnel; the app skips invalid entries and
+     never hardcodes unverified third-party relays. Edit the row to add your own
+     relays, or delete/unset it to fall back to the built-in default. If the
+     row is missing or unreachable, hosting still works with the custom relay
+     or `bore.pub:7835`.
 3. **Phase 4 additions included in the script** (idempotent, non-destructive):
    - `on_auth_user_created` trigger (`public.handle_new_user()`) on
      `auth.users`: on every new auth user it inserts into
@@ -290,7 +328,7 @@ The client credentials live in `lib/config.dart`: the project URL
      limit** (the bucket upsert re-applies `file_size_limit = 52428800` = 50 MB
      on every run; Dashboard → Storage → mods → Settings also works).
    - Seeds `latest_version = 1.1.0` and Phase 4 notes with `on conflict (key) do
-     nothing` (keeps existing values; the Phase 5/6 seed above sets `1.3.0` on
+     nothing` (keeps existing values; the Phase 5/7 seed above sets `1.3.1` on
      a fresh database).
 4. **Phase 3 additions still included** (also safe to re-run):
    - Seeds `app_config` keys (only if missing):
@@ -340,18 +378,18 @@ The client credentials live in `lib/config.dart`: the project URL
    `update storage.buckets set file_size_limit = 52428800 where id = 'mods';`.
    The app also rejects files over `AppConfig.maxModFileBytes` (50 MB) before
    uploading.
-8. **Publishing an update:** push a `v1.3.0` tag (the release workflow builds
+8. **Publishing an update:** push a `v1.3.1` tag (the release workflow builds
    the 3 artifacts and publishes them), then in SQL:
    ```sql
    insert into public.app_config (key, value) values
-     ('latest_version', '1.3.0'),
-     ('update_notes', 'Phase 6: pure Dart bore hosting on Android and Windows, Android tunnel notification, Required Mods check.'),
+     ('latest_version', '1.3.1'),
+     ('update_notes', 'Phase 7: resilient bore relay fallback, custom relay override, relay reachability status, manual fallback guidance for older Minecraft Java versions.'),
      ('update_url_android_arm64', 'https://github.com/<you>/<repo>/releases/latest/download/app-arm64-v8a-release.apk'),
      ('update_url_android_armv7', 'https://github.com/<you>/<repo>/releases/latest/download/app-armeabi-v7a-release.apk'),
      ('update_url_windows', 'https://github.com/<you>/<repo>/releases/latest/download/modsync-windows-x64.zip')
    on conflict (key) do update set value = excluded.value;
    ```
-   Users on older builds see `Update Available: v1.3.0` on next launch. Bump
+   Users on older builds see `Update Available: v1.3.1` on next launch. Bump
    `version:` in `pubspec.yaml` too.
 9. **Email provider:** synthetic addresses look like `name@modsync.local` and
    cannot receive mail, so **Confirm email** must be off. Keep Email enabled.
@@ -363,7 +401,7 @@ The client credentials live in `lib/config.dart`: the project URL
 
 | Table | Columns |
 | --- | --- |
-| `app_config` | `key` (PK), `value`, `created_at` — `invite_code` + update checker keys |
+| `app_config` | `key` (PK), `value`, `created_at` — `invite_code`, update checker keys and optional `bore_relays` (`host:port` list; missing row falls back to `bore.pub:7835`) |
 | `users_profile` | `id` (PK, = `auth.uid()`), `username` (unique, case-insensitive), `created_at` — auto-filled by the `on_auth_user_created` trigger |
 | `groups` | `id`, `name`, `invite_code` (unique, uppercase, auto-generated 5 chars), `created_by` (`on delete cascade` references), `created_at` |
 | `group_members` | `group_id` (`on delete cascade`), `user_id`, `created_at`, PK `(group_id, user_id)` |
@@ -607,15 +645,16 @@ The client credentials live in `lib/config.dart`: the project URL
   connection (Android may drop the socket in the background and catches up on
   resume). True closed-app push notifications require a future phase adding
   Firebase Cloud Messaging (or another push provider) plus a server-side send
-  trigger/Edge Function; they are intentionally out of scope for v1.3.0.
+  trigger/Edge Function; they are intentionally out of scope for v1.3.1.
 
 ### LAN Session Sharing (pure Dart `bore` + Required Mods)
 
 - **Pure Dart `bore` client (`lib/services/bore_client.dart`):**
-  - No `bore.exe`, no native plugin: connects with `dart:io` `Socket` to
-    `bore.pub:7835` (configurable `host` / `controlPort` for mock-server tests)
-    and sets `SocketOption.tcpNoDelay = true` on control, proxy and game
-    sockets to avoid Minecraft lag.
+  - No `bore.exe`, no native plugin: connects with `dart:io` `Socket` to a
+    configured `BoreRelay` (`host` / `controlPort`; default `bore.pub:7835`,
+    configurable for relays and mock-server tests) and sets
+    `SocketOption.tcpNoDelay = true` on control, proxy and game sockets to
+    avoid Minecraft lag.
   - Control framing is UTF-8 JSON delimited by a single null byte (`0x00`); a
     byte buffer handles fragmented TCP chunks and multiple frames arriving in
     one chunk.
@@ -640,10 +679,48 @@ The client credentials live in `lib/config.dart`: the project URL
   - `stop()` destroys the control socket and every remaining proxy/local
     socket. Unexpected control close/error while running invokes
     `onUnexpectedDisconnect(reason)` exactly once (distinct from `stop()`).
-  - Unreachable `bore.pub:7835` (offline / firewall / server down / handshake
-    timeout) throws a friendly error reminding the user that they can paste a
-    manual `playit.gg` / `e4mc` / ZeroTier address instead.
+  - Unreachable relay (offline / firewall / server down / handshake timeout)
+    throws a friendly error reminding the user that they can pick a custom
+    relay or paste a manual `playit.gg` / `e4mc` / ZeroTier address instead.
+  - IPv6 relay hosts are formatted with brackets (`[::1]:7835`) when building
+    the assigned address.
+- **Relay parsing, resolution, store and probe:**
+  - `lib/utils/bore_relay.dart` defines `BoreRelay(host, port)` with canonical
+    `endpoint` (`host:port`, bracketed IPv6), case-insensitive equality/hash,
+    `parseBoreRelay` (`host:port` or bare host defaulting to `7835`, trims
+    surrounding whitespace, strips `tcp://`, accepts bracketed IPv6, rejects
+    other schemes/internal whitespace/line breaks/malformed hosts/ports outside
+    1..65535), `validateBoreRelay` (user-facing validation message),
+    `parseBoreRelayList` (comma/newline separated, case-insensitive dedupe,
+    skips invalid entries), `resolveBoreRelays` and
+    `defaultBoreRelay = bore.pub:7835`.
+  - Resolution order for starting/testing the tunnel:
+    **custom relay** (saved locally) → **remote `app_config.bore_relays`**
+    (when non-empty) → **`defaultBoreRelay` (`bore.pub:7835`)**.
+  - `BoreRelayStore` (`lib/services/bore_relay_store.dart`) persists the
+    optional custom relay under `shared_preferences` key
+    `modsync.custom_bore_relay` (`load`, `save`, `clear`); invalid stored
+    values behave like no override.
+  - `CloudService.fetchConfiguredBoreRelays()` reads `app_config` key
+    `bore_relays` and gracefully returns `const []` on a missing row, invalid
+    value or network error; it never breaks `Host LAN` or `fetchAppConfig()`.
+  - `probeRelay(BoreRelay, {timeout = 3s})` in `bore_client.dart` connects with
+    `Socket.connect`, immediately closes the socket and returns
+    `RelayProbeResult(relay, isReachable, latencyMs, error)`; failures never
+    throw and report `latencyMs == null`.
 - **`LanTunnelService` (`lib/services/lan_tunnel_service.dart`):**
+  - `start(localPort, {relays})` (e.g. `start(25565, relays: ...)`) tries the
+    resolved relays in order, falling back automatically on
+    network/refused/timeout/unreachable failures (including auth `Challenge`
+    errors when another relay exists). Each relay is attempted at most once;
+    `stop()` during a handshake cancels immediately without trying the next
+    relay. When every relay fails, `LanTunnelException` lists the tried
+    endpoints and notes that **Or share address manually** with `playit.gg` /
+    `ZeroTier` works on all Minecraft Java versions (including 1.12.2 /
+    1.16.4).
+  - Tracks `activeRelay` for the relay that accepted the tunnel; `stop()` and
+    the Android foreground notification use the actual
+    `<relayHost>:<assignedPort>` address.
   - Hosts on **both Android and Windows** by default (no platform guard, no
     `Process.start`, no `bore.exe` lookup); `bore` forwards **Minecraft Java
     Edition TCP** only.
@@ -660,8 +737,9 @@ The client credentials live in `lib/config.dart`: the project URL
     Android by default) and exposes `foregroundServiceGranted` (`true`/`false`/
     `null` on non-Android); denial still lets the tunnel run and the UI shows a
     battery-optimization tip.
-  - If `bore.pub:7835` is unreachable, `start()` throws `LanTunnelException`
-    with the manual-address reminder.
+  - If every configured relay is unreachable, `start()` throws
+    `LanTunnelException` listing the tried endpoints with the manual-address
+    reminder.
   - Cleanup is wired to **Stop Hosting**, screen `dispose()`, group delete,
     `AppLifecycleState.detached` / `AppLifecycleListener` exit, before-exit
     hooks, Realtime session deletion (`lan_sessions` row removed), and an
@@ -697,16 +775,22 @@ The client credentials live in `lib/config.dart`: the project URL
     and the active card + success snackbar remind the user to exclude ModSync
     from battery optimization.
 - **Host LAN dialog (`group_detail_screen.dart`):** scrollable on compact
-  Android screens. **Both Android and Windows** show LAN Port (`e.g. 54321`,
+  Android screens. **Both Android and Windows** show a compact **Relay Server**
+  section (active `host:port` with a **Checking...** / **Online (120 ms)** /
+  **Offline / Unreachable** badge, async probe when the dialog opens,
+  **Recheck** icon button, **Edit / Custom Relay** `host:port` field with inline
+  validation, **Save**, **Reset to default**, and an offline hint mentioning a
+  custom relay or **Or share address manually** with `playit.gg` / `ZeroTier`
+  for all versions including 1.12.2 / 1.16.4), LAN Port (`e.g. 54321`,
   validated 1..65535), optional note (max 80 chars) and **Start Tunnel**; a
   collapsible **Or share address manually** section (`playit.gg / e4mc /
-  ZeroTier`) stays available on both. Manual addresses are trimmed, reject empty
-  input/internal spaces/newlines/bad ports/hosts and accept domain, IPv4 and
-  bracketed IPv6 `host:port` forms. The optional **Required Mods** section has
-  a local profile picker that prefills `Minecraft version`, `Loader` and all
-  enabled `.jar` files (skipping `.jar.disabled`), Select All / Clear buttons,
-  compact toggle chips and a selected count; the host can include/exclude
-  individual mods before starting.
+  ZeroTier`) stays available on both and is never blocked by relay status.
+  Manual addresses are trimmed, reject empty input/internal spaces/newlines/bad
+  ports/hosts and accept domain, IPv4 and bracketed IPv6 `host:port` forms. The
+  optional **Required Mods** section has a local profile picker that prefills
+  `Minecraft version`, `Loader` and all enabled `.jar` files (skipping
+  `.jar.disabled`), Select All / Clear buttons, compact toggle chips and a
+  selected count; the host can include/exclude individual mods before starting.
 - **Required Mods model & comparison:**
   - `LanSession` (`lib/models/lan_session.dart`) adds optional `mcVersion`,
     `loader` and `requiredMods` (`List<String>`) with backward-compatible
@@ -791,19 +875,24 @@ The client credentials live in `lib/config.dart`: the project URL
   one after **Send Missing Mods**. Requests are transient broadcast events, so
   there is no SQL migration or RLS change for this phase.
 - **Manual fallback (all platforms):** Group Detail → **Host LAN** → expand
-  **Or share address manually**.
+  **Or share address manually** (always available, even if the relay badge is
+  offline).
   - **playit.gg:** create a TCP tunnel to your local Minecraft LAN port, copy
     the public `host:port` it gives you, then share it in the manual field.
   - **e4mc:** open your singleplayer world with the e4mc mod; it prints a
-    public `host:port` in chat — paste it into the manual field.
+    public `host:port` in chat — paste it into the manual field. (`e4mc` is not
+    available for older Minecraft Java versions.)
   - **ZeroTier:** join the same ZeroTier network, then share
     `<your-zeroTier-IP>:<lan-port>` (e.g. `10.147.20.5:54321`) manually.
+  - `playit.gg` and ZeroTier work on **all Minecraft Java versions**, including
+    `1.12.2` and `1.16.4`, where `e4mc` is unavailable.
   - For all manual options, start Minecraft → **Open to LAN**, note the port in
     chat, start your tunnel app, then share the public address here.
 - **Packaging / requirements:** no `bore.exe` or other binary is needed on
-  Windows or Android; the pure Dart `bore` client only makes an outbound TCP
-  connection to `bore.pub:7835` (no router port forwarding, admin privileges,
-  VPN adapter or native plugin). `WindowsUpdaterService` still only overwrites
+  Windows or Android; the pure Dart `bore` client only makes outbound TCP
+  connections to the configured relay(s) (default `bore.pub:7835`; no unverified
+  third-party relay is hardcoded) with no router port forwarding, admin
+  privileges, VPN adapter or native plugin. `WindowsUpdaterService` still only overwrites
   files from the release zip and preserves existing files such as a leftover
   `bore.exe` or user data. **Minecraft Java Edition / TCP only** (no Bedrock,
   UDP, LAN broadcast discovery or VPN functionality).
@@ -932,8 +1021,8 @@ Notes:
 
 ## Tests
 
-`flutter test` runs 162 tests without touching Supabase, the internet or real
-plugins (bore client tests use local loopback `ServerSocket` mocks):
+`flutter test` runs 174 tests without touching Supabase, the internet or real
+plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
 
 - `test/folder_service_test.dart` — Phase 1 helpers, test-JAR builder and the
   Windows file-system backend against a temp directory.
@@ -949,12 +1038,14 @@ plugins (bore client tests use local loopback `ServerSocket` mocks):
   config with debug fallback and fail-fast on partial config, keeps R8/resource
   shrinking + proguard, `.gitignore` ignores keystores/`key.properties`, CI uses
   JDK 21 + decodes `ANDROID_KEYSTORE_BASE64` + exports env vars and keeps all
-  three artifacts/publishing, pubspec is `1.3.0+4`, `supabase/schema.sql` has
+  three artifacts/publishing, pubspec is `1.3.1+5`, `supabase/schema.sql` has
   the `users_profile` trigger, invite-code backfill/constraint/RPC, history
   delete policy, `lan_sessions` table/grants/RLS/Realtime plus the Phase 6
-  `mc_version` / `loader` / `required_mods` columns + array constraint, and the
-  Android foreground service manifest entries + Kotlin channel/service files
-  contain the expected declarations.
+  `mc_version` / `loader` / `required_mods` columns + array constraint, the
+  Phase 7 `latest_version = '1.3.1'` and idempotent
+  `('bore_relays', 'bore.pub:7835')` seed, and the Android foreground service
+  manifest entries + Kotlin channel/service files contain the expected
+  declarations.
 - `test/bore_client_test.dart` — pure Dart `BoreClient` against a real local
   mock `ServerSocket`: `Hello: 0` handshake, fragmented + batched null-delimited
   frames, `"Heartbeat"` string + object heartbeats ignored, `Connection` UUID
@@ -962,8 +1053,15 @@ plugins (bore client tests use local loopback `ServerSocket` mocks):
   server, one player disconnecting while the tunnel stays alive, a failed local
   game connect not killing the control tunnel, `Error` and `Challenge`
   handling, mid-handshake `stop()`, unexpected disconnect callback once + socket
-  teardown, and clean `stop()` socket destruction.
-- `test/lan_session_test.dart` — `parseBoreAddress`, `validateLanPort`,
+  teardown, clean `stop()` socket destruction, `probeRelay` reachable latency
+  vs closed port, and `LanTunnelService` falling back from a closed first relay
+  to a live second mock relay.
+- `test/lan_session_test.dart` — `bore_relay.dart` parsing (`host:port`, bare
+  host defaulting to 7835, `tcp://`, bracketed IPv6, whitespace/case),
+  invalid schemes/spaces/line breaks/hosts/port ranges, list parsing with
+  comma/newline separators and case-insensitive dedupe, `resolveBoreRelays`
+  priority, `BoreRelayStore` persistence/save/clear and invalid stored value
+  fallback, `parseBoreAddress`, `validateLanPort`,
   `validateManualLanAddress`, `LanSession` `toJson`/`fromJson` round-trip with
   `mcVersion`/`loader`/`requiredMods` + backward-compatible old rows +
   `copyWith`, `normalizeLanMeta`, `sanitizeRequiredMods` (basename, `.disabled`,
@@ -973,10 +1071,12 @@ plugins (bore client tests use local loopback `ServerSocket` mocks):
   case-insensitive dedupe, persistence across reload and unreadable JSON
   fallback), and `LanTunnelService` (Android + Windows hosting through
   an injected pure-Dart client, foreground-service hook true/false, concurrent
-  start guard, stop during handshake, unexpected disconnect resetting state +
-  FGS stop + callback, unreachable server friendly manual-address error,
-  `stopAllActive()` stopping a running pure-Dart tunnel + hooks, duplicate stop
-  idempotent).
+  start guard, stop during handshake cancelling without trying the next relay,
+  multi-relay fallback tracking `activeRelay`, all relays failing lists tried
+  endpoints + manual fallback for 1.12.2 / 1.16.4, unexpected disconnect
+  resetting state + FGS stop + callback, unreachable server friendly
+  manual-address error, `stopAllActive()` stopping a running pure-Dart tunnel +
+  hooks, duplicate stop idempotent).
 - `test/app_update_test.dart` — semver parsing/comparison (`1.0.1 > 1.0.0`,
   `1.10.0 > 1.2.0`, `v` prefix, `+build`, malformed input), update URL
   validation, ABI selection (arm64 preferred, armv7 fallback, unknown → arm64,
@@ -1030,7 +1130,14 @@ plugins (bore client tests use local loopback `ServerSocket` mocks):
   those jars, targeting the username); FGS denial shows the battery hint +
   snackbar note; unexpected tunnel disconnect clears the session, stops the
   foreground service and best-effort removes the DB row; leaving the screen
-  unsubscribes the LAN channel.
+  unsubscribes the LAN channel. Phase 7 relay flows: Host LAN dialog shows the
+  active relay from remote `bore_relays` with an `Online (120 ms)` badge and
+  async probe, rejects invalid custom relays inline without persisting, saves a
+  normalized custom relay that overrides the remote list, **Recheck** reports
+  `Offline / Unreachable` plus the custom-relay/manual hint (`playit.gg` and
+  ZeroTier including 1.12.2 / 1.16.4), **Reset to default** clears the override
+  and falls back to the remote list, and manual address sharing still starts a
+  session while the relay is offline.
 
 Not covered by automated tests (needs a real device / backend): SAF folder
 pick / `pickFiles` on Android, drag-and-drop events on Windows, live Supabase
@@ -1048,8 +1155,10 @@ connectivity through the tunnel.
 | `permission denied for table …` (`42501`) or `relation "public.…" does not exist` (`42P01`) | `supabase/schema.sql` has not been applied. Run it in the SQL Editor. |
 | Realtime updates do not arrive / popup never shows | Re-run the Realtime section of `supabase/schema.sql` and verify `pg_publication_tables` lists `mod_recipients`, `mod_transfers`, `groups`, `group_members` (see query above). |
 | LAN card never updates live | Re-run `supabase/schema.sql`; confirm `supabase_realtime` lists `lan_sessions` (`select * from pg_publication_tables where tablename = 'lan_sessions';`) and RLS policy `lan_sessions_select_member` exists. |
-| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or the bore server is down. Check internet access and retry, or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
-| *"This bore server requires authentication (challenge)…"* | The server at `bore.pub:7835` now requires auth, which ModSync's pure Dart client does not support; use a manual address. |
+| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or every configured relay is down. The error lists the tried endpoints. Check internet access and retry, set a custom relay in **Host LAN → Relay Server**, or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
+| Relay badge shows **Offline / Unreachable** | Tap **Recheck**; if still offline, save a custom relay (`host:port`) or use **Or share address manually**. `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4 (e4mc is unavailable on older versions). The dialog does not block manual sharing while the relay is offline. |
+| App ignores `app_config.bore_relays` | Ensure the row exists in `app_config` (`insert into public.app_config (key, value) values ('bore_relays', 'bore.pub:7835') on conflict (key) do nothing;`), use comma/newline-separated `host:port` entries, and remember a saved custom relay overrides the remote list. Missing rows/network errors fall back to the custom relay then `bore.pub:7835`. |
+| *"This bore server requires authentication (challenge)…"* | The relay requires auth, which ModSync's pure Dart client does not support; ModSync automatically tries the next configured relay if one exists, otherwise use a custom relay that supports bore or a manual address. |
 | Android tunnel dies when switching to Minecraft | Keep the ongoing `ModSync Tunnel active` notification enabled and exclude ModSync from battery optimization (Settings → Apps → ModSync → Battery → Unrestricted). If notification permission was denied the tunnel still runs, but the system may kill it in the background. |
 | Android 13+ never shows the tunnel notification | Grant the notification permission when prompted (Settings → Apps → ModSync → Notifications). Denial keeps the tunnel running and shows the battery-optimization note. |
 | Required Mods shows everything as Missing | Pick your local profile in the card's **Compare with profile** dropdown; it loads that profile's mods folder. If the folder is Not Set / Permission Lost, open the profile and pick/restore the folder. |
@@ -1058,7 +1167,7 @@ connectivity through the tunnel.
 | Host never sees a friend's missing-mod request | Requests use the transient Supabase Realtime broadcast `lan_mod_request` on `modsync:lan_requests:<group_id>`; the host must have the group's detail screen open with the active LAN session and both devices online. No SQL change is required. |
 | **Stop Hosting** missing | Only the current session host or the group owner can stop a LAN session. |
 | *"Could not start LAN session: … another row violates row-level security"* | Apply the Phase 5/6 `lan_sessions` policies from `supabase/schema.sql`; only group members can insert/update as themselves. |
-| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.3.0`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
+| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.3.1`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
 | *"Could not find the function public.join_group_by_code"* | Run `supabase/schema.sql`. |
 | *"No invite code is configured on the server"* / *"Invalid invite code."* | Check `app_config.invite_code`; comparison is case-sensitive and trimmed. |
 | *"That name is taken"* / *"That name is already registered"* | `users_profile.username` is unique (case-insensitive). Pick another name or sign in with the PIN. |
@@ -1086,7 +1195,7 @@ connectivity through the tunnel.
 - In-app APK download/install (updates open the download URL in the browser).
 - Syncing local profiles between devices; profiles stay in `shared_preferences`.
 - True background / closed-app push notifications: no Firebase or FCM is
-  integrated in v1.3.0. Realtime popups only work while the app is running;
+  integrated in v1.3.1. Realtime popups only work while the app is running;
   closed-app notifications require a future Firebase Cloud Messaging (FCM)
   phase with a server-side push sender.
 - Real byte-level upload progress or resumable uploads (the batch UI reports

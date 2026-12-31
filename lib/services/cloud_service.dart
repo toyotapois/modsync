@@ -11,6 +11,7 @@ import '../models/lan_session.dart';
 import '../models/mod_profile.dart';
 import '../utils/app_update.dart';
 import '../utils/auth_identity.dart';
+import '../utils/bore_relay.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
 import '../utils/history.dart';
@@ -1345,6 +1346,25 @@ class CloudService extends ChangeNotifier {
         if (row['key'] is String)
           row['key'] as String: row['value']?.toString() ?? '',
     };
+  }
+
+  /// Reads the optional `app_config.bore_relays` list (comma- or
+  /// newline-separated `host:port` endpoints). Missing rows, invalid entries or
+  /// network/config errors gracefully return an empty list so hosting can
+  /// still fall back to the built-in default relay or a custom relay.
+  Future<List<BoreRelay>> fetchConfiguredBoreRelays() async {
+    try {
+      final rows = await client
+          .from('app_config')
+          .select('key, value')
+          .eq('key', boreRelaysConfigKey)
+          .limit(1);
+      if (rows.isEmpty) return const <BoreRelay>[];
+      final raw = rows.first['value'];
+      return parseBoreRelayList(raw?.toString());
+    } catch (_) {
+      return const <BoreRelay>[];
+    }
   }
 
   /// Listens for INSERT/UPDATE/DELETE on `mod_recipients` filtered to this

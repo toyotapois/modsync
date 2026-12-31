@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:modsync/services/bore_client.dart';
+import 'package:modsync/services/lan_tunnel_service.dart';
+import 'package:modsync/utils/bore_relay.dart';
 
 /// Buffers raw bytes from a socket and lets tests await null-delimited frames
 /// or raw text without losing data that arrived before the expectation.
@@ -600,6 +602,84 @@ void main() {
         // An explicit stop afterwards is idempotent and does not re-notify.
         await client.stop();
         expect(reasons, hasLength(1));
+      },
+    );
+  });
+
+  group('Relay probe and multi-relay fallback', () {
+    test('probeRelay reports a reachable local relay with latency', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final sub = server.listen((socket) {
+        socket.destroy();
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        await server.close();
+      });
+      final relay = BoreRelay(host: '127.0.0.1', port: server.port);
+
+      final result = await probeRelay(
+        relay,
+        timeout: const Duration(milliseconds: 500),
+      );
+      expect(result.relay, relay);
+      expect(result.isReachable, isTrue);
+      expect(result.latencyMs, isNotNull);
+      expect(result.latencyMs!, greaterThanOrEqualTo(0));
+      expect(result.error, isNull);
+    });
+
+    test('probeRelay reports a closed port as unreachable', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final closedPort = probe.port;
+      await probe.close();
+      final relay = BoreRelay(host: '127.0.0.1', port: closedPort);
+
+      final result = await probeRelay(
+        relay,
+        timeout: const Duration(milliseconds: 500),
+      );
+      expect(result.relay, relay);
+      expect(result.isReachable, isFalse);
+      expect(result.latencyMs, isNull);
+      expect(result.error, isNotNull);
+    });
+
+    test(
+      'LanTunnelService falls back from a closed first relay to the next mock relay',
+      () async {
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final closedPort = probe.port;
+        await probe.close();
+
+        final server = await _MockBoreServer.start();
+        addTearDown(server.close);
+        final firstClosed = BoreRelay(host: '127.0.0.1', port: closedPort);
+        final second = BoreRelay(host: '127.0.0.1', port: server.port);
+
+        final service = LanTunnelService(
+          handshakeTimeout: const Duration(seconds: 3),
+          foregroundServiceStart: (_) async => true,
+          foregroundServiceStop: () async {},
+        );
+        addTearDown(service.stop);
+
+        final startFuture = service.start(
+          25565,
+          relays: <BoreRelay>[firstClosed, second],
+        );
+        await server.controlConnected.future.timeout(
+          const Duration(seconds: 3),
+        );
+        await server.controlInbox!.readFrame(); // Hello
+        await server.sendControl(<String, dynamic>{'Hello': 45678});
+
+        expect(await startFuture, '127.0.0.1:45678');
+        expect(service.isRunning, isTrue);
+        expect(service.address, '127.0.0.1:45678');
+        expect(service.activeRelay, second);
+        await service.stop();
+        expect(service.activeRelay, isNull);
       },
     );
   });
