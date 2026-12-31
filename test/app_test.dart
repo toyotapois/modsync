@@ -31,6 +31,7 @@ import 'package:modsync/utils/cloud_errors.dart';
 import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
 import 'package:modsync/utils/lan_address.dart';
+import 'package:modsync/utils/tailscale_helper.dart';
 import 'package:modsync/widgets/send_mod_form.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
@@ -834,6 +835,8 @@ Future<void> _pumpGroupDetail(
   LanTunnelService? tunnelService,
   BoreRelayStore? boreRelayStore,
   RelayProbe? relayProbe,
+  Future<String?> Function()? detectTailscaleIp,
+  ExternalUrlOpener? openUrl,
   Future<void> Function(String groupId, {SendModPrefill? prefill})? onSendMod,
   bool settle = true,
 }) async {
@@ -853,6 +856,8 @@ Future<void> _pumpGroupDetail(
         onSendMod: onSendMod ?? (_, {prefill}) async {},
         tunnelService: tunnelService,
         boreRelayStore: boreRelayStore,
+        detectTailscaleIp: detectTailscaleIp ?? () async => null,
+        openUrl: openUrl,
         relayProbe:
             relayProbe ??
             (relay) async => RelayProbeResult(
@@ -2546,19 +2551,10 @@ void main() {
         );
         expect(extractionCommand, contains("Expand-Archive -LiteralPath '"));
         expect(extractionCommand, contains(' -Force'));
-        expect(launchedExe, 'powershell.exe');
-        expect(
-          launchedArgs,
-          containsAllInOrder(<String>[
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-WindowStyle',
-            'Hidden',
-            '-File',
-          ]),
-        );
-        expect(launchedArgs!.last, updater.scriptPath);
+        expect(launchedExe, 'cmd.exe');
+        expect(launchedArgs, <String>['/c', updater.scriptPath]);
+        expect(updater.scriptPath.endsWith('apply_update.cmd'), isTrue);
+        expect(File(updater.scriptPath).existsSync(), isTrue);
         expect(launchedMode, ProcessStartMode.detached);
         expect(exitCodes, [0]);
         // No external browser was opened; the detached script took over.
@@ -3629,24 +3625,43 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Host LAN Session'), findsOneWidget);
-        // Both Android and Windows now offer LAN Port + Start Tunnel.
+        // Tailscale is the primary/default section; bore + manual are collapsed.
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-ip-field')),
+          findsOneWidget,
+        );
         expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
-        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsOneWidget);
-        expect(find.text('Start Tunnel'), findsOneWidget);
-        expect(find.text('Start bore Tunnel'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('lan-share-tailscale')),
+          findsOneWidget,
+        );
         expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
-        expect(find.byKey(const ValueKey('lan-battery-note')), findsOneWidget);
-        // Manual fallback is collapsible.
+        expect(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-battery-note')), findsNothing);
         expect(
           find.byKey(const ValueKey('lan-manual-address-field')),
           findsNothing,
         );
-        await tester.tap(find.text('Or share address manually'));
+        await tester.tap(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+        );
         await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsOneWidget);
+        expect(find.text('Start Tunnel'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-battery-note')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('lan-manual-address-field')),
           findsOneWidget,
         );
+        expect(find.text('Or share address manually'), findsOneWidget);
 
         // Invalid manual address stays inline and never reaches the cloud.
         await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
@@ -3753,6 +3768,80 @@ void main() {
       },
     );
 
+    testWidgets(
+      'Tailscale LAN session shows Tailscale badge and Need Tailscale help',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        cloud.lanSession = session(
+          address: '100.101.102.103:25565',
+          hostId: 'u-bob',
+        );
+        final opened = <({Uri url, LaunchMode mode})>[];
+        Future<bool> openUrl(Uri url, LaunchMode mode) async {
+          opened.add((url: url, mode: mode));
+          return true;
+        }
+
+        await _pumpGroupDetail(tester, cloud: cloud, openUrl: openUrl);
+        expect(addressText(tester), '100.101.102.103:25565');
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-badge')),
+          findsOneWidget,
+        );
+        expect(find.text('Tailscale'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-copy-ip')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-need-tailscale')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const ValueKey('lan-need-tailscale')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('tailscale-install-dialog')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Wi-Fi & 4G'), findsOneWidget);
+        // Cancel never launches a URL.
+        await tester.tap(
+          find.byKey(const ValueKey('tailscale-install-cancel')),
+        );
+        await tester.pumpAndSettle();
+        expect(opened, isEmpty);
+
+        await tester.tap(find.byKey(const ValueKey('lan-need-tailscale')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('tailscale-install-download')),
+        );
+        await tester.pumpAndSettle();
+        expect(opened, hasLength(1));
+        expect(opened.single.url.toString(), tailscaleAndroidUrl);
+        expect(opened.single.mode, LaunchMode.externalApplication);
+      },
+    );
+
+    testWidgets(
+      'non-Tailscale LAN session hides Tailscale badge but keeps Need Tailscale help',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        cloud.lanSession = session(address: 'bore.pub:34812');
+
+        await _pumpGroupDetail(tester, cloud: cloud);
+        expect(find.byKey(const ValueKey('lan-tailscale-badge')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('lan-need-tailscale')),
+          findsOneWidget,
+        );
+      },
+    );
+
     testWidgets('session host and group owner both see Stop Hosting', (
       tester,
     ) async {
@@ -3823,6 +3912,243 @@ void main() {
     });
 
     testWidgets(
+      'Host LAN defaults to Tailscale, shows install prompt and shares Tailscale IP',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final opened = <({Uri url, LaunchMode mode})>[];
+        var openResult = true;
+        Future<bool> openUrl(Uri url, LaunchMode mode) async {
+          opened.add((url: url, mode: mode));
+          return openResult;
+        }
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          detectTailscaleIp: () async => null,
+          openUrl: openUrl,
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+
+        // Tailscale section is visible and primary; alternatives collapsed.
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-status')),
+          findsOneWidget,
+        );
+        expect(find.text('Tailscale Not Detected'), findsOneWidget);
+        expect(find.textContaining('free (no credit card)'), findsOneWidget);
+        expect(find.textContaining('1.12.2, 1.16.4'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-install')),
+          findsOneWidget,
+        );
+        expect(find.text('Install Tailscale'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-guide')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Open Tailscale & sign in'), findsOneWidget);
+        expect(
+          find.text('In Minecraft, click Open to LAN and note the port.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Share LAN Session'), findsWidgets);
+        expect(
+          find.byKey(const ValueKey('lan-alternative-methods')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsNothing);
+        expect(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<SelectableText>(
+                find.byKey(const ValueKey('lan-tailscale-preview-text')),
+              )
+              .data,
+          '100.x.y.z:54321',
+        );
+
+        // Install prompt targets Android (Google Play) with Cancel/Download.
+        await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('tailscale-install-dialog')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Android (Google Play)'), findsOneWidget);
+        expect(find.textContaining('open Google Play'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('tailscale-install-cancel')),
+          findsOneWidget,
+        );
+        expect(find.text('Cancel'), findsWidgets);
+        expect(find.text('Download Now'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('tailscale-install-cancel')),
+        );
+        await tester.pumpAndSettle();
+        expect(opened, isEmpty);
+
+        // Failed launch falls back to a friendly snackbar containing the URL.
+        openResult = false;
+        await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('tailscale-install-download')),
+        );
+        await tester.pumpAndSettle();
+        expect(opened.single.url.toString(), tailscaleAndroidUrl);
+        expect(opened.single.mode, LaunchMode.externalApplication);
+        expect(find.textContaining(tailscaleAndroidUrl), findsOneWidget);
+        await _finishSnackBar(tester);
+
+        // Invalid Tailscale IP is rejected inline.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-tailscale-ip-field')),
+          '192.168.1.5',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-port-field')),
+          '25565',
+        );
+        await tester.pump();
+        expect(
+          tester
+              .widget<SelectableText>(
+                find.byKey(const ValueKey('lan-tailscale-preview-text')),
+              )
+              .data,
+          '192.168.1.5:25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-tailscale')));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Enter a valid Tailscale IP (100.x.y.z).'),
+          findsOneWidget,
+        );
+        expect(cloud.startLanSessionCalls, 0);
+
+        // Valid Tailscale IP + port shares via the existing LAN session flow.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-tailscale-ip-field')),
+          '100.101.102.103',
+        );
+        await tester.pump();
+        expect(
+          tester
+              .widget<SelectableText>(
+                find.byKey(const ValueKey('lan-tailscale-preview-text')),
+              )
+              .data,
+          '100.101.102.103:25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-tailscale')));
+        await tester.pumpAndSettle();
+        final started = cloud.startedLanSessions.single;
+        expect(started.address, '100.101.102.103:25565');
+        expect(started.groupId, 'g1');
+        expect(addressText(tester), '100.101.102.103:25565');
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-badge')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'Host LAN detects local Tailscale IP, refreshes it and opens Windows download page',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        try {
+          final cloud = FakeCloudService();
+          final detail = makeDetail();
+          cloud.groups.add(detail.group);
+          cloud.groupDetail = detail;
+          var detectionCalls = 0;
+          final opened = <({Uri url, LaunchMode mode})>[];
+          await _pumpGroupDetail(
+            tester,
+            cloud: cloud,
+            detectTailscaleIp: () async {
+              detectionCalls++;
+              return detectionCalls == 1 ? '100.88.1.2' : '100.90.0.5';
+            },
+            openUrl: (url, mode) async {
+              opened.add((url: url, mode: mode));
+              return true;
+            },
+          );
+          await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Tailscale Connected'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('lan-tailscale-detected-ip')),
+            findsOneWidget,
+          );
+          expect(find.text('100.88.1.2'), findsWidgets);
+          expect(
+            tester
+                .widget<TextField>(
+                  find.byKey(const ValueKey('lan-tailscale-ip-field')),
+                )
+                .controller
+                ?.text,
+            '100.88.1.2',
+          );
+          expect(
+            find.byKey(const ValueKey('lan-tailscale-hint')),
+            findsNothing,
+          );
+          expect(find.text('Install Tailscale'), findsOneWidget);
+
+          // Refresh button re-runs detection and updates the field.
+          await tester.tap(find.byKey(const ValueKey('lan-tailscale-refresh')));
+          await tester.pumpAndSettle();
+          expect(detectionCalls, 2);
+          expect(find.text('100.90.0.5'), findsWidgets);
+          expect(
+            tester
+                .widget<TextField>(
+                  find.byKey(const ValueKey('lan-tailscale-ip-field')),
+                )
+                .controller
+                ?.text,
+            '100.90.0.5',
+          );
+
+          // Windows target: official download page.
+          await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+          await tester.pumpAndSettle();
+          expect(find.text('Install Tailscale (Windows (PC))'), findsOneWidget);
+          expect(
+            find.textContaining('official Tailscale download page'),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const ValueKey('tailscale-install-download')),
+          );
+          await tester.pumpAndSettle();
+          expect(opened.single.url.toString(), tailscaleWindowsUrl);
+          expect(opened.single.mode, LaunchMode.externalApplication);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
+
+    testWidgets(
       'Host LAN dialog shows LAN Port + Start Tunnel on Android and Windows',
       (tester) async {
         // Android (default test platform): dialog fields + battery note.
@@ -3834,6 +4160,14 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('lan-host-button')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-tailscale-section')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+        );
+        await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('lan-start-tunnel')), findsOneWidget);
         expect(find.text('Start Tunnel'), findsOneWidget);
         expect(find.text('Or share address manually'), findsOneWidget);
@@ -3862,6 +4196,10 @@ void main() {
           await tester.tap(find.byKey(const ValueKey('lan-host-button')));
           await tester.pumpAndSettle();
           expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
+          await tester.tap(
+            find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+          );
+          await tester.pumpAndSettle();
           expect(
             find.byKey(const ValueKey('lan-start-tunnel')),
             findsOneWidget,
@@ -3933,6 +4271,10 @@ void main() {
         );
         await tester.tap(find.byKey(const ValueKey('lan-host-button')));
         await tester.pumpAndSettle();
+        await tester.tap(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+        );
+        await tester.pumpAndSettle();
 
         expect(find.text('Relay Server'), findsOneWidget);
         expect(find.byKey(const ValueKey('lan-relay-active')), findsOneWidget);
@@ -4001,8 +4343,9 @@ void main() {
           'remote.example.com:7000',
         );
 
-        await tester.tap(find.text('Or share address manually'));
-        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('lan-manual-address-field')),
+        );
         await tester.enterText(
           find.byKey(const ValueKey('lan-manual-address-field')),
           'manual.example.net:25565',
@@ -4103,6 +4446,13 @@ void main() {
         await tester.enterText(
           find.byKey(const ValueKey('lan-port-field')),
           '25565',
+        );
+        await tester.tap(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('lan-start-tunnel')),
         );
         await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
         await tester.pump();
@@ -4243,6 +4593,13 @@ void main() {
         await tester.enterText(
           find.byKey(const ValueKey('lan-port-field')),
           '25565',
+        );
+        await tester.tap(
+          find.text('Alternative Methods (playit.gg / Custom bore relay)'),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('lan-start-tunnel')),
         );
         await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
         await tester.pumpAndSettle();

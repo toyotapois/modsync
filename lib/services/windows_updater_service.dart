@@ -49,7 +49,7 @@ typedef WindowsUpdateDownloader =
 typedef WindowsCommandRunner =
     Future<ProcessResult> Function(String executable, List<String> arguments);
 
-/// Starts a detached child process (used for the PowerShell apply script).
+/// Starts a detached child process (used for the batch apply script).
 typedef WindowsDetachedProcessStarter =
     Future<Process> Function(
       String executable,
@@ -64,10 +64,12 @@ typedef WindowsDetachedProcessStarter =
 /// 2. Extract it with PowerShell `Expand-Archive -Force` into
 ///    `%TEMP%\modsync_update\extracted`.
 /// 3. Locate the extracted folder that contains `modsync.exe` (flat or nested).
-/// 4. Write `apply_update.ps1` that waits for this PID to exit, copies the
-///    extracted files over the install folder without deleting unrelated files
-///    (e.g. `bore.exe`), relaunches `modsync.exe` and cleans up the temp dir.
-/// 5. Start the script detached through `powershell.exe`.
+/// 4. Write a plain batch `apply_update.cmd` that waits for this PID to exit,
+///    copies the extracted files over the install folder (with retries and a
+///    timestamped `update.log`), relaunches `modsync.exe` and removes the temp
+///    folder only after a successful copy.
+/// 5. Start the script detached through `cmd.exe /c` (no PowerShell script or
+///    `-ExecutionPolicy Bypass`, which reduces antivirus false positives).
 ///
 /// Strictly guarded by [isWindows] (`Platform.isWindows` by default): Android
 /// and other platforms never touch this path.
@@ -122,7 +124,9 @@ class WindowsUpdaterService {
 
   String get extractedPath => p.join(updateRootPath, 'extracted');
 
-  String get scriptPath => p.join(updateRootPath, 'apply_update.ps1');
+  String get scriptPath => p.join(updateRootPath, 'apply_update.cmd');
+
+  String get logPath => p.join(updateRootPath, 'update.log');
 
   /// Directory containing the running `modsync.exe`.
   String get targetDirectory =>
@@ -148,6 +152,11 @@ class WindowsUpdaterService {
         '${quotePowerShellLiteral(zipPath)} '
         '-DestinationPath ${quotePowerShellLiteral(destinationPath)} -Force';
   }
+
+  /// Doubles `%` so a literal path is not interpreted as a batch variable when
+  /// it is expanded inside `apply_update.cmd`.
+  static String _escapeBatchLiteral(String value) =>
+      value.replaceAll('%', '%%');
 
   /// Finds the extracted directory that contains `modsync.exe`.
   ///
@@ -184,76 +193,97 @@ class WindowsUpdaterService {
     return null;
   }
 
-  /// Generates the detached PowerShell script that applies the update.
+  /// Generates the plain batch script that applies the update.
   ///
   /// The script:
-  /// 1. waits (up to [waitTimeoutSeconds]) for [pid] to exit;
-  /// 2. copies every file from [sourceDirectory] over [targetDirectory],
-  ///    overwriting matching files only (never deleting `bore.exe` or other
-  ///    unrelated files);
-  /// 3. relaunches `modsync.exe` from [targetDirectory];
-  /// 4. removes [updateRootPath].
+  /// 1. waits (up to [waitTimeoutSeconds]) for [pid] to exit by polling
+  ///    `tasklist` with `timeout /t 2 /nobreak`;
+  /// 2. copies every file from [sourceDirectory] over [targetDirectory] with
+  ///    `xcopy /E /Y /I` and up to [maxCopyAttempts] (default 5) retries,
+  ///    overwriting matching files only and never deleting `bore.exe` or other
+  ///    unrelated files;
+  /// 3. logs timestamped progress/errors to `update.log` under
+  ///    [updateRootPath];
+  /// 4. relaunches `modsync.exe` from [targetDirectory] with
+  ///    `start "" /D "%TARGET_DIR%" "%TARGET_DIR%\modsync.exe"`;
+  /// 5. deletes [updateRootPath] only after a successful copy; on failure the
+  ///    temp folder and `update.log` are kept for troubleshooting.
   static String buildApplyScript({
     required int pid,
     required String sourceDirectory,
     required String targetDirectory,
     required String updateRootPath,
     int waitTimeoutSeconds = 60,
+    int maxCopyAttempts = 5,
   }) {
-    final source = quotePowerShellLiteral(sourceDirectory);
-    final target = quotePowerShellLiteral(targetDirectory);
-    final root = quotePowerShellLiteral(updateRootPath);
-    final maxAttempts = (waitTimeoutSeconds * 4).clamp(1, 100000);
-    return '''
-# ModSync self-update script (generated).
-# Waits for the running app to exit, copies the extracted release over the
-# install folder, relaunches modsync.exe and cleans up the temp directory.
-\$ErrorActionPreference = 'Stop'
-\$targetPid = $pid
-\$source = $source
-\$target = $target
-\$updateRoot = $root
-\$exePath = Join-Path \$target 'modsync.exe'
+    final source = _escapeBatchLiteral(sourceDirectory);
+    final target = _escapeBatchLiteral(targetDirectory);
+    final root = _escapeBatchLiteral(updateRootPath);
+    final waitAttempts = ((waitTimeoutSeconds + 1) ~/ 2).clamp(1, 100000);
+    final copyAttempts = maxCopyAttempts.clamp(1, 100);
+    final script =
+        '''
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+rem ModSync self-update script (generated).
+rem Waits for ModSync PID $pid to exit, copies the extracted release over the
+rem install folder (up to $copyAttempts attempts), relaunches modsync.exe and
+rem removes the temp folder only after a successful copy.
+set "TARGET_PID=$pid"
+set "SOURCE_DIR=$source"
+set "TARGET_DIR=$target"
+set "UPDATE_ROOT=$root"
+set "LOG=%UPDATE_ROOT%\\update.log"
 
-# 1) Wait for the current ModSync process to exit (up to ${waitTimeoutSeconds}s).
-\$attempts = 0
-while (\$attempts -lt $maxAttempts) {
-  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-  \$attempts++
-}
+>>"%LOG%" echo [%DATE% %TIME%] ModSync update started for PID %TARGET_PID%.
+>>"%LOG%" echo [%DATE% %TIME%] Waiting up to ${waitTimeoutSeconds}s for ModSync to exit.
+set "WAIT_COUNT=0"
+:wait_pid
+tasklist /FI "PID eq %TARGET_PID%" /NH 2>nul | find "%TARGET_PID%" >nul
+if errorlevel 1 goto pid_exited
+set /a WAIT_COUNT+=1
+if %WAIT_COUNT% GEQ $waitAttempts goto pid_timeout
+timeout /t 2 /nobreak >nul
+goto wait_pid
 
-try {
-  # 2) Copy every extracted file over the install folder. Existing files with
-  #    the same relative path are overwritten; nothing is deleted, so bore.exe
-  #    and unrelated user files in the install folder stay untouched.
-  Get-ChildItem -LiteralPath \$source -Recurse -Force -File | ForEach-Object {
-    \$relative = \$_.FullName.Substring(\$source.Length).TrimStart('\\')
-    \$destination = Join-Path \$target \$relative
-    \$parent = Split-Path -Parent \$destination
-    if (-not (Test-Path -LiteralPath \$parent)) {
-      New-Item -ItemType Directory -Path \$parent -Force | Out-Null
-    }
-    Copy-Item -LiteralPath \$_.FullName -Destination \$destination -Force
-  }
+:pid_timeout
+>>"%LOG%" echo [%DATE% %TIME%] WARNING: ModSync PID %TARGET_PID% is still running after ${waitTimeoutSeconds}s; trying copy anyway.
+goto copy_start
 
-  # 3) Relaunch the updated modsync.exe.
-  if (Test-Path -LiteralPath \$exePath) {
-    Start-Process -FilePath \$exePath
-  }
-} finally {
-  # 4) Clean up the temporary update folder (retry briefly while handles close).
-  Start-Sleep -Milliseconds 400
-  for (\$i = 0; \$i -lt 5; \$i++) {
-    try {
-      Remove-Item -LiteralPath \$updateRoot -Recurse -Force -ErrorAction Stop
-      break
-    } catch {
-      Start-Sleep -Milliseconds 300
-    }
-  }
-}
+:pid_exited
+>>"%LOG%" echo [%DATE% %TIME%] ModSync process exited.
+
+:copy_start
+set "COPY_ATTEMPT=0"
+:copy_retry
+set /a COPY_ATTEMPT+=1
+>>"%LOG%" echo [%DATE% %TIME%] Copy attempt %COPY_ATTEMPT% of $copyAttempts.
+xcopy "%SOURCE_DIR%\\*" "%TARGET_DIR%\\" /E /Y /I /Q >>"%LOG%" 2>&1
+if not errorlevel 1 goto copy_success
+>>"%LOG%" echo [%DATE% %TIME%] Copy attempt %COPY_ATTEMPT% failed with code %ERRORLEVEL%.
+if %COPY_ATTEMPT% GEQ $copyAttempts goto copy_failed
+timeout /t 2 /nobreak >nul
+goto copy_retry
+
+:copy_failed
+>>"%LOG%" echo [%DATE% %TIME%] ERROR: Could not copy update files after $copyAttempts attempts. Keeping update.log for details.
+exit /b 1
+
+:copy_success
+>>"%LOG%" echo [%DATE% %TIME%] Update files copied successfully.
+if not exist "%TARGET_DIR%\\modsync.exe" goto exe_missing
+>>"%LOG%" echo [%DATE% %TIME%] Relaunching ModSync.
+start "" /D "%TARGET_DIR%" "%TARGET_DIR%\\modsync.exe"
+cd /d "%TEMP%"
+>>"%LOG%" echo [%DATE% %TIME%] Update complete; removing temp folder.
+rd /s /q "%UPDATE_ROOT%" >nul 2>&1
+exit /b 0
+
+:exe_missing
+>>"%LOG%" echo [%DATE% %TIME%] ERROR: modsync.exe was not found in the target folder after copying.
+exit /b 1
 ''';
+    return script.replaceAll('\n', '\r\n');
   }
 
   static Future<void> _defaultDownload(
@@ -299,8 +329,8 @@ try {
     }
   }
 
-  /// Downloads and extracts the update, writes the detached apply script and
-  /// starts it with `powershell.exe`.
+  /// Downloads and extracts the update, writes the detached batch apply script
+  /// and starts it with `cmd.exe /c`.
   ///
   /// Throws [WindowsUpdaterException] on any failure (and cleans the temp
   /// folder). On success the detached script waits for this process to exit,
@@ -369,7 +399,7 @@ try {
         ]);
       } catch (error) {
         throw WindowsUpdaterException(
-          'Could not run PowerShell to extract the update: $error',
+          'Could not extract the update archive: $error',
         );
       }
       if (result.exitCode != 0) {
@@ -390,8 +420,8 @@ try {
         );
       }
 
-      // 3) Write the detached apply/relaunch/cleanup script (UTF-8 BOM so
-      //    Windows PowerShell 5.1 reads non-ASCII paths correctly).
+      // 3) Write the plain batch apply/relaunch/cleanup script (UTF-8 without
+      //    BOM so cmd.exe reads `@echo off` as the first line).
       onProgress(const WindowsUpdateProgress(WindowsUpdateStage.restarting));
       final script = buildApplyScript(
         pid: _pid,
@@ -400,21 +430,13 @@ try {
         updateRootPath: root.path,
       );
       final scriptFile = File(scriptPath);
-      await scriptFile.writeAsString(
-        '\uFEFF$script',
-        encoding: utf8,
-        flush: true,
-      );
+      await scriptFile.writeAsString(script, encoding: utf8, flush: true);
 
-      // 4) Start the script detached and hidden.
+      // 4) Start the batch script detached through cmd.exe /c. No PowerShell
+      //    script or -ExecutionPolicy Bypass is used here.
       try {
-        await _processStarter('powershell.exe', <String>[
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-File',
+        await _processStarter('cmd.exe', <String>[
+          '/c',
           scriptFile.path,
         ], ProcessStartMode.detached);
       } catch (error) {

@@ -19,11 +19,13 @@ import '../services/ignored_mods_store.dart';
 import '../services/lan_tunnel_service.dart';
 import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
+import '../services/update_service.dart';
 import '../utils/auth_identity.dart';
 import '../utils/bore_relay.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
 import '../utils/lan_address.dart';
+import '../utils/tailscale_helper.dart';
 import '../widgets/common.dart';
 import '../widgets/text_prompt_dialog.dart';
 
@@ -46,6 +48,8 @@ class GroupDetailScreen extends StatefulWidget {
     this.tunnelService,
     this.boreRelayStore,
     this.relayProbe,
+    this.detectTailscaleIp,
+    this.openUrl,
   });
 
   final CloudService cloud;
@@ -66,6 +70,12 @@ class GroupDetailScreen extends StatefulWidget {
 
   /// Test hook: replaces the TCP relay reachability probe.
   final RelayProbe? relayProbe;
+
+  /// Test hook: replaces local Tailscale IP detection.
+  final Future<String?> Function()? detectTailscaleIp;
+
+  /// Test hook: replaces external URL launch for Tailscale install prompts.
+  final ExternalUrlOpener? openUrl;
 
   @override
   State<GroupDetailScreen> createState() => _GroupDetailScreenState();
@@ -121,6 +131,24 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
 
   bool get _isAndroidPlatform =>
       defaultTargetPlatform == TargetPlatform.android;
+
+  bool get _isWindowsPlatform =>
+      defaultTargetPlatform == TargetPlatform.windows;
+
+  Future<String?> _detectTailscaleIp() {
+    final detector = widget.detectTailscaleIp;
+    if (detector != null) return detector();
+    return detectLocalTailscaleIp();
+  }
+
+  Future<void> _showTailscaleInstallPrompt() {
+    return showTailscaleInstallPrompt(
+      context,
+      isAndroid: _isAndroidPlatform,
+      isWindows: _isWindowsPlatform,
+      openUrl: widget.openUrl,
+    );
+  }
 
   @override
   void initState() {
@@ -868,10 +896,13 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
       context: context,
       builder: (_) => _LanHostDialog(
         isAndroid: _isAndroidPlatform,
+        isWindows: _isWindowsPlatform,
         profiles: widget.profiles,
         cloud: widget.cloud,
         relayStore: widget.boreRelayStore,
         relayProbe: widget.relayProbe,
+        detectTailscaleIp: _detectTailscaleIp,
+        openUrl: widget.openUrl,
       ),
     );
     if (request == null || _disposed || !mounted) return;
@@ -1467,6 +1498,19 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                   ),
                 ),
               ),
+              if (isTailscaleLanAddress(session.address)) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Tag(
+                    'Tailscale',
+                    key: const ValueKey('lan-tailscale-badge'),
+                    icon: Icons.hub_outlined,
+                    background: colors.secondaryContainer,
+                    foreground: colors.onSecondaryContainer,
+                  ),
+                ),
+              ],
               const SizedBox(height: 8),
               Text(
                 'Hosted by @${_lanHostUsername ?? '…'}',
@@ -1580,6 +1624,14 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                     icon: const Icon(Icons.copy_outlined, size: 18),
                     label: const Text('Copy IP'),
                   ),
+                  OutlinedButton.icon(
+                    key: const ValueKey('lan-need-tailscale'),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_showTailscaleInstallPrompt()),
+                    icon: const Icon(Icons.help_outline, size: 18),
+                    label: const Text('Need Tailscale?'),
+                  ),
                   if (canStop)
                     OutlinedButton.icon(
                       key: const ValueKey('lan-stop-hosting'),
@@ -1627,9 +1679,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                 const SizedBox(height: 8),
               ],
               Text(
-                'Host a Minecraft LAN world for this group: ModSync can tunnel '
-                'your LAN port automatically with bore on Android and Windows, '
-                'or share a manual playit.gg / e4mc / ZeroTier address.',
+                'Host a Minecraft LAN world for this group: use Tailscale for '
+                'the easiest hosting across Wi-Fi and 4G on all Minecraft Java '
+                'versions, or fall back to a bore tunnel / manual address.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                   height: 1.35,
@@ -2538,6 +2590,70 @@ class _RequiredModBadge extends StatelessWidget {
   }
 }
 
+/// Shows the device-aware Tailscale install confirmation dialog and opens the
+/// matching download URL via `url_launcher` when the user confirms.
+Future<void> showTailscaleInstallPrompt(
+  BuildContext context, {
+  required bool isAndroid,
+  required bool isWindows,
+  ExternalUrlOpener? openUrl,
+}) async {
+  final target = detectTailscaleDownloadTarget(
+    isAndroid: isAndroid,
+    isWindows: isWindows,
+  );
+  final message = target.url == tailscaleAndroidUrl
+      ? 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
+            'Do you want to open Google Play to download it?'
+      : target.url == tailscaleWindowsUrl
+      ? 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
+            'Do you want to open the official Tailscale download page for '
+            '${target.label} to download it?'
+      : 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
+            'Do you want to open the official Tailscale download page to '
+            'download it?';
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) {
+      return AlertDialog(
+        key: const ValueKey('tailscale-install-dialog'),
+        icon: const Icon(Icons.hub_outlined),
+        title: Text('Install Tailscale (${target.label})'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            key: const ValueKey('tailscale-install-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('tailscale-install-download'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Download Now'),
+          ),
+        ],
+      );
+    },
+  );
+  if (confirmed != true || !context.mounted) return;
+  var launched = false;
+  try {
+    launched = await UpdateService(openUrl: openUrl).openExternal(target.url);
+  } catch (_) {
+    launched = false;
+  }
+  if (!launched && context.mounted) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Could not open ${target.url}. Open it manually in your browser.',
+        ),
+      ),
+    );
+  }
+}
+
 /// What the Host LAN dialog asks the screen to start.
 class _LanStartRequest {
   const _LanStartRequest({
@@ -2565,29 +2681,37 @@ class _LanStartRequest {
   final List<String> requiredMods;
 }
 
-/// Host LAN dialog: LAN port + Start Tunnel on BOTH Android and Windows,
-/// optional metadata/Required Mods from a local profile, plus a collapsible
-/// manual address fallback.
+/// Host LAN dialog: Tailscale-first hosting (auto-detected IP, install helper,
+/// live address preview and Share LAN Session), optional metadata/Required Mods
+/// from a local profile, plus a collapsed Alternative Methods section with the
+/// existing bore relay probe/tunnel and manual address fallback.
 class _LanHostDialog extends StatefulWidget {
   const _LanHostDialog({
     required this.isAndroid,
+    required this.isWindows,
     required this.cloud,
     this.profiles,
     this.relayStore,
     this.relayProbe,
+    this.detectTailscaleIp,
+    this.openUrl,
   });
 
   final bool isAndroid;
+  final bool isWindows;
   final CloudService cloud;
   final ProfileStore? profiles;
   final BoreRelayStore? relayStore;
   final RelayProbe? relayProbe;
+  final Future<String?> Function()? detectTailscaleIp;
+  final ExternalUrlOpener? openUrl;
 
   @override
   State<_LanHostDialog> createState() => _LanHostDialogState();
 }
 
 class _LanHostDialogState extends State<_LanHostDialog> {
+  final TextEditingController _tailscaleIp = TextEditingController();
   final TextEditingController _port = TextEditingController();
   final TextEditingController _manual = TextEditingController();
   final TextEditingController _note = TextEditingController();
@@ -2602,6 +2726,10 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   final Set<String> _selectedMods = <String>{};
   bool? _notificationGranted;
   String? _profileMessage;
+
+  // Tailscale primary section.
+  String? _detectedTailscaleIp;
+  bool _detectingTailscale = true;
 
   // Relay Server section.
   late final BoreRelayStore _relayStore;
@@ -2622,6 +2750,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     _relayStore = widget.relayStore ?? BoreRelayStore();
     _relayProbe = widget.relayProbe ?? ((relay) => probeRelay(relay));
     unawaited(_initRelay());
+    unawaited(_refreshTailscaleIp(initial: true));
     if (widget.isAndroid) {
       unawaited(_checkNotificationPermission());
     }
@@ -2637,6 +2766,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
 
   @override
   void dispose() {
+    _tailscaleIp.dispose();
     _port.dispose();
     _manual.dispose();
     _note.dispose();
@@ -2644,6 +2774,30 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     _loader.dispose();
     _relay.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshTailscaleIp({bool initial = false}) async {
+    if (!initial && mounted) {
+      setState(() => _detectingTailscale = true);
+    }
+    String? ip;
+    try {
+      final detector = widget.detectTailscaleIp;
+      ip = await (detector != null ? detector() : detectLocalTailscaleIp());
+    } catch (_) {
+      ip = null;
+    }
+    if (!mounted) return;
+    final cleanIp = ip?.trim();
+    setState(() {
+      _detectingTailscale = false;
+      _detectedTailscaleIp = (cleanIp != null && cleanIp.isNotEmpty)
+          ? cleanIp
+          : null;
+      if (_detectedTailscaleIp != null) {
+        _tailscaleIp.text = _detectedTailscaleIp!;
+      }
+    });
   }
 
   Future<void> _initRelay() async {
@@ -2863,6 +3017,33 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     );
   }
 
+  void _submitTailscale() {
+    final ip = _tailscaleIp.text.trim();
+    if (ip.isEmpty) {
+      setState(() => _error = 'Enter your Tailscale IP (100.x.y.z).');
+      return;
+    }
+    if (!isTailscaleIp(ip)) {
+      setState(() => _error = 'Enter a valid Tailscale IP (100.x.y.z).');
+      return;
+    }
+    final problem = validateLanPort(_port.text);
+    if (problem != null) {
+      setState(() => _error = problem);
+      return;
+    }
+    final port = int.parse(_port.text.trim());
+    String address;
+    try {
+      address = buildLanAddress(ip, port);
+    } catch (_) {
+      setState(() => _error = 'Enter a valid Tailscale IP (100.x.y.z).');
+      return;
+    }
+    setState(() => _error = null);
+    Navigator.of(context).pop(_buildRequest(manualAddress: address));
+  }
+
   void _submitTunnel() {
     final problem = validateLanPort(_port.text);
     if (problem != null) {
@@ -2870,7 +3051,242 @@ class _LanHostDialogState extends State<_LanHostDialog> {
       return;
     }
     final port = int.parse(_port.text.trim());
+    setState(() => _error = null);
     Navigator.of(context).pop(_buildRequest(borePort: port));
+  }
+
+  String get _tailscalePreview {
+    final ip = _tailscaleIp.text.trim();
+    final host = ip.isEmpty ? '100.x.y.z' : ip;
+    final rawPort = _port.text.trim();
+    final port = int.tryParse(rawPort);
+    if (port != null && port >= 1 && port <= 65535) {
+      return buildLanAddress(host, port);
+    }
+    final shownPort = rawPort.isEmpty ? '54321' : rawPort;
+    return '$host:$shownPort';
+  }
+
+  Widget _buildTailscaleSection(ThemeData theme) {
+    final colors = theme.colorScheme;
+    final connected = _detectedTailscaleIp != null;
+    final statusLabel = _detectingTailscale
+        ? 'Checking Tailscale...'
+        : connected
+        ? 'Tailscale Connected'
+        : 'Tailscale Not Detected';
+    final statusBg = connected
+        ? colors.tertiaryContainer
+        : colors.surfaceContainerHigh;
+    final statusFg = connected
+        ? colors.onTertiaryContainer
+        : colors.onSurfaceVariant;
+    final installButton = connected
+        ? TextButton.icon(
+            key: const ValueKey('lan-tailscale-install'),
+            onPressed: () => unawaited(
+              showTailscaleInstallPrompt(
+                context,
+                isAndroid: widget.isAndroid,
+                isWindows: widget.isWindows,
+                openUrl: widget.openUrl,
+              ),
+            ),
+            icon: const Icon(Icons.download_outlined, size: 16),
+            label: const Text('Install Tailscale'),
+          )
+        : FilledButton.tonalIcon(
+            key: const ValueKey('lan-tailscale-install'),
+            onPressed: () => unawaited(
+              showTailscaleInstallPrompt(
+                context,
+                isAndroid: widget.isAndroid,
+                isWindows: widget.isWindows,
+                openUrl: widget.openUrl,
+              ),
+            ),
+            icon: const Icon(Icons.download_outlined, size: 18),
+            label: const Text('Install Tailscale'),
+          );
+
+    return Container(
+      key: const ValueKey('lan-tailscale-section'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.hub_outlined, size: 18, color: colors.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Tailscale',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Container(
+                key: const ValueKey('lan-tailscale-status'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: statusBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  statusLabel,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: statusFg,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('lan-tailscale-refresh'),
+                tooltip: 'Refresh IP',
+                visualDensity: VisualDensity.compact,
+                onPressed: _detectingTailscale
+                    ? null
+                    : () => unawaited(_refreshTailscaleIp()),
+                icon: const Icon(Icons.refresh, size: 18),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (connected) ...[
+            Row(
+              children: [
+                Icon(
+                  Icons.check_circle_outline,
+                  size: 16,
+                  color: colors.primary,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SelectableText(
+                    _detectedTailscaleIp!,
+                    key: const ValueKey('lan-tailscale-detected-ip'),
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ] else
+            Text(
+              'Tailscale is free (no credit card), works on Wi-Fi and 4G, and '
+              'supports all Minecraft Java versions (1.12.2, 1.16.4, etc.).',
+              key: const ValueKey('lan-tailscale-hint'),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+                height: 1.3,
+              ),
+            ),
+          const SizedBox(height: 8),
+          Align(alignment: Alignment.centerLeft, child: installButton),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('lan-tailscale-ip-field'),
+            controller: _tailscaleIp,
+            keyboardType: TextInputType.number,
+            textInputAction: TextInputAction.next,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Tailscale IP',
+              hintText: '100.x.y.z',
+              helperText: 'Auto-filled when Tailscale is running; editable.',
+              isDense: true,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGuideStep(ThemeData theme, String number, String text) {
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 18,
+            height: 18,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: colors.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              number,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: colors.onPrimaryContainer,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+                height: 1.3,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTailscaleGuide(ThemeData theme) {
+    return Container(
+      key: const ValueKey('lan-tailscale-guide'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'HOW TO HOST WITH TAILSCALE',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              letterSpacing: 0.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          _buildGuideStep(
+            theme,
+            '1',
+            'Open Tailscale & sign in (same network / Node Sharing with '
+                'friends).',
+          ),
+          _buildGuideStep(
+            theme,
+            '2',
+            'In Minecraft, click Open to LAN and note the port.',
+          ),
+          _buildGuideStep(
+            theme,
+            '3',
+            'Enter the port above & tap Share LAN Session.',
+          ),
+        ],
+      ),
+    );
   }
 
   String _relayStatusLabel() {
@@ -3081,68 +3497,17 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'Share your Minecraft LAN world with this group. ModSync '
-              'tunnels your LAN port with the built-in bore client (Java '
-              'Edition / TCP), or you can share a manual address.',
+              'Share your Minecraft LAN world with this group. Tailscale is '
+              'the easiest way to host across Wi-Fi and 4G on every Minecraft '
+              'Java version; bore tunnel and manual address options are under '
+              'Alternative Methods below.',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colors.onSurfaceVariant,
                 height: 1.35,
               ),
             ),
-            if (widget.isAndroid) ...[
-              const SizedBox(height: 10),
-              Container(
-                key: const ValueKey('lan-battery-note'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: permissionsDenied
-                      ? colors.errorContainer
-                      : colors.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 1),
-                      child: Icon(
-                        permissionsDenied
-                            ? Icons.notifications_off_outlined
-                            : Icons.battery_saver_outlined,
-                        size: 16,
-                        color: permissionsDenied
-                            ? colors.onErrorContainer
-                            : colors.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        permissionsDenied
-                            ? 'Notifications are off: the tunnel still works, '
-                                  'but Android may stop it in the background. '
-                                  'Exclude ModSync from battery optimization '
-                                  'while hosting.'
-                            : 'Tip: keep ModSync unrestricted in Android battery '
-                                  'settings while hosting so the tunnel stays '
-                                  'alive when you switch to Minecraft.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: permissionsDenied
-                              ? colors.onErrorContainer
-                              : colors.onSurfaceVariant,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
             const SizedBox(height: 10),
-            _buildRelaySection(theme),
+            _buildTailscaleSection(theme),
             const SizedBox(height: 12),
             TextField(
               key: const ValueKey('lan-port-field'),
@@ -3151,15 +3516,54 @@ class _LanHostDialogState extends State<_LanHostDialog> {
               keyboardType: TextInputType.number,
               maxLength: 5,
               textInputAction: TextInputAction.next,
+              onChanged: (_) => setState(() {}),
               decoration: const InputDecoration(
-                labelText: 'LAN Port',
-                hintText: 'e.g. 54321',
+                labelText: 'Minecraft LAN Port',
+                hintText: '54321',
                 helperText:
                     'Minecraft chat shows this port after "Open to LAN".',
                 counterText: '',
               ),
             ),
             const SizedBox(height: 8),
+            Container(
+              key: const ValueKey('lan-tailscale-preview'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.link_outlined,
+                    size: 16,
+                    color: colors.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: SelectableText(
+                      _tailscalePreview,
+                      key: const ValueKey('lan-tailscale-preview-text'),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              key: const ValueKey('lan-share-tailscale'),
+              onPressed: _loadingProfile ? null : _submitTailscale,
+              icon: const Icon(Icons.share_outlined, size: 18),
+              label: const Text('Share LAN Session'),
+            ),
+            const SizedBox(height: 10),
+            _buildTailscaleGuide(theme),
+            const SizedBox(height: 10),
             TextField(
               key: const ValueKey('lan-note-field'),
               controller: _note,
@@ -3170,13 +3574,6 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                 hintText: 'e.g. 1.20.1 Fabric',
                 counterText: '',
               ),
-            ),
-            const SizedBox(height: 10),
-            FilledButton.icon(
-              key: const ValueKey('lan-start-tunnel'),
-              onPressed: _loadingProfile ? null : _submitTunnel,
-              icon: const Icon(Icons.lan_outlined, size: 18),
-              label: const Text('Start Tunnel'),
             ),
             const SizedBox(height: 16),
             Text(
@@ -3346,20 +3743,101 @@ class _LanHostDialogState extends State<_LanHostDialog> {
             Theme(
               data: theme.copyWith(dividerColor: Colors.transparent),
               child: ExpansionTile(
-                key: const ValueKey('lan-manual-expansion'),
+                key: const ValueKey('lan-alternative-methods'),
+                initiallyExpanded: false,
                 tilePadding: EdgeInsets.zero,
-                childrenPadding: const EdgeInsets.only(top: 4),
+                childrenPadding: const EdgeInsets.only(top: 4, bottom: 4),
                 title: Text(
-                  'Or share address manually',
+                  'Alternative Methods (playit.gg / Custom bore relay)',
                   style: theme.textTheme.labelLarge,
                 ),
-                subtitle: Text(
-                  'playit.gg / e4mc / ZeroTier',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colors.onSurfaceVariant,
-                  ),
-                ),
                 children: [
+                  if (widget.isAndroid) ...[
+                    Container(
+                      key: const ValueKey('lan-battery-note'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: permissionsDenied
+                            ? colors.errorContainer
+                            : colors.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: Icon(
+                              permissionsDenied
+                                  ? Icons.notifications_off_outlined
+                                  : Icons.battery_saver_outlined,
+                              size: 16,
+                              color: permissionsDenied
+                                  ? colors.onErrorContainer
+                                  : colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              permissionsDenied
+                                  ? 'Notifications are off: the tunnel still '
+                                        'works, but Android may stop it in the '
+                                        'background. Exclude ModSync from '
+                                        'battery optimization while hosting.'
+                                  : 'Tip: keep ModSync unrestricted in Android '
+                                        'battery settings while using the bore '
+                                        'tunnel so it stays alive when you '
+                                        'switch to Minecraft.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: permissionsDenied
+                                    ? colors.onErrorContainer
+                                    : colors.onSurfaceVariant,
+                                height: 1.3,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  _buildRelaySection(theme),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonalIcon(
+                      key: const ValueKey('lan-start-tunnel'),
+                      onPressed: _loadingProfile ? null : _submitTunnel,
+                      icon: const Icon(Icons.lan_outlined, size: 18),
+                      label: const Text('Start Tunnel'),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Uses the Minecraft LAN Port above with the pure-Dart '
+                    'bore client (Java Edition / TCP).',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.3,
+                    ),
+                  ),
+                  const Divider(height: 24),
+                  Text(
+                    'Or share address manually',
+                    style: theme.textTheme.labelLarge,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'playit.gg / e4mc / ZeroTier',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   TextField(
                     key: const ValueKey('lan-manual-address-field'),
                     controller: _manual,

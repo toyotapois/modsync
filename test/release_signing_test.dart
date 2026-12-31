@@ -79,8 +79,8 @@ void main() {
       },
     );
 
-    test('pubspec version is bumped to 1.3.1+5', () {
-      expect(pubspec, contains('version: 1.3.1+5'));
+    test('pubspec version is bumped to 1.4.0+6', () {
+      expect(pubspec, contains('version: 1.4.0+6'));
     });
 
     test('schema hardens users_profile, triggers, invite codes and history', () {
@@ -185,8 +185,8 @@ void main() {
       );
       expect(schema, contains('lan_sessions_required_mods_is_array'));
       expect(schema, contains("jsonb_typeof(required_mods) = 'array'"));
-      expect(schema, contains("('latest_version', '1.3.1')"));
-      // Phase 7 (v1.3.1): optional bore_relays seed row.
+      expect(schema, contains("('latest_version', '1.4.0')"));
+      // Phase 7 (v1.3.1, kept in v1.4.0): optional bore_relays seed row.
       expect(schema, contains("('bore_relays', 'bore.pub:7835')"));
       expect(
         schema,

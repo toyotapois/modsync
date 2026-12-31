@@ -875,8 +875,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 enum _UpdateDialogPhase { idle, working, failed }
 
 /// Windows update dialog with in-place download progress, extraction and
-/// restart. Calls [onExit] only after the detached PowerShell updater script
-/// was launched and active bore tunnels were stopped.
+/// restart. Calls [onExit] only after the detached batch `apply_update.cmd`
+/// script was launched (via `cmd.exe /c`) and active bore tunnels were stopped.
 class _WindowsUpdateDialog extends StatefulWidget {
   const _WindowsUpdateDialog({
     required this.update,

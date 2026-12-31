@@ -1,11 +1,41 @@
-# ModSync — Phase 7 (v1.3.1)
+# ModSync — Phase 8 (v1.4.0)
 
 A lightweight, cross-platform Flutter app (**Android + Windows, one codebase**)
 for sharing Minecraft mod `.jar` files with friends through Supabase. The UI is
 entirely in English, flat Material 3, with no blurs, custom animations or
 third-party state-management packages.
 
-Phase 7 (v1.3.1+5) makes built-in `bore` LAN hosting resilient when
+Phase 8 (v1.4.0+6) makes **Tailscale** the primary, recommended LAN hosting and
+joining workflow on Android and Windows for **all Minecraft Java versions**:
+
+- **Tailscale-first Host LAN dialog** — auto-detects a local `100.64.0.0/10`
+  Tailscale IP (`NetworkInterface.list`, IPv4, no loopback), shows a
+  **Tailscale Connected** badge with the IP (or **Tailscale Not Detected** with
+  a concise note that Tailscale is free with no credit card, works on Wi-Fi and
+  4G, and supports all Minecraft Java versions including `1.12.2` / `1.16.4`),
+  provides a one-tap **Install Tailscale** prompt and keeps an editable
+  **Tailscale IP** field, **Minecraft LAN Port** (`1..65535`, hint `54321`),
+  live `100.x.y.z:54321` preview, **Share LAN Session** and a 3-step guide.
+- **Device-aware Tailscale install prompt** — detects Android
+  (`Android (Google Play)` → **Open Google Play**, Play Store URL) or Windows
+  (`Windows (PC)` → **Open Download Page**, official Windows URL) and opens the
+  matching URL through `url_launcher` in `LaunchMode.externalApplication`
+  (other platforms use the general download page). The same dialog is available
+  from **Need Tailscale?** on the active LAN session card.
+- **Collapsed Alternative Methods** — the existing pure-Dart `bore` relay
+  status/probe, custom relay override, **Start Tunnel**, and manual
+  `playit.gg` / `e4mc` / `ZeroTier` address sharing stay available under
+  **Alternative Methods (playit.gg / Custom bore relay)**.
+- **Tailscale badge on shared sessions** — an active LAN session whose address
+  host is a `100.64.0.0/10` Tailscale IP shows a small **Tailscale** badge
+  alongside **Copy IP**, Required Mods comparison and all other LAN actions.
+- **Batch Windows updater** — the self-updater now writes and launches a plain
+  `apply_update.cmd` via `cmd.exe /c` (no `apply_update.ps1` / PowerShell
+  `-ExecutionPolicy Bypass` script), with bounded process-exit polling, `xcopy`
+  retries, timestamped `update.log`, and `/D` relaunch, reducing antivirus
+  false positives.
+
+Phase 7 (v1.3.1+5) made built-in `bore` LAN hosting resilient when
 `bore.pub:7835` is unavailable:
 
 - **automatic multi-relay fallback** — the tunnel tries relays in order and
@@ -55,14 +85,16 @@ shows `@<name> needs N mods to join LAN: a.jar, b.jar` with **Send Missing
 Mods** opening the existing Batch Send form prefilled with matching jars from
 the host's profile and targeting the requester (no extra database table).
 
-The LAN Session card stays in Group Detail: hosts start the built-in tunnel
-(LAN port + **Start Tunnel**) on Android or Windows through the resolved relay
-list, or share a manual `playit.gg` / `e4mc` / ZeroTier address (`host:port`)
-through the collapsible fallback section. Everyone in the group sees the live
-`host:port` address instantly through Supabase Realtime, with **Copy IP** and
-host/owner-only **Stop Hosting**. `public.lan_sessions` keeps its existing
-member/host/owner RLS policies, `replica identity full` and Realtime
-publication.
+The LAN Session card stays in Group Detail: hosts use **Tailscale** as the
+primary workflow (auto-detected IP + port → **Share LAN Session**) on Android
+or Windows, or expand **Alternative Methods (playit.gg / Custom bore relay)**
+to start the built-in `bore` tunnel through the resolved relay list or share a
+manual `playit.gg` / `e4mc` / ZeroTier address (`host:port`). Everyone in the
+group sees the live `host:port` address instantly through Supabase Realtime,
+with **Copy IP**, a **Tailscale** badge for `100.64.0.0/10` addresses,
+**Need Tailscale?** help, and host/owner-only **Stop Hosting**.
+`public.lan_sessions` keeps its existing member/host/owner RLS policies,
+`replica identity full` and Realtime publication.
 
 Phase 5 delivered the original LAN Session Sharing card + `lan_sessions` table.
 Phase 4 delivered **release keystore signing** (env vars / `key.properties`
@@ -88,7 +120,7 @@ Actions workflow that builds all three release artifacts.
 | --- | --- |
 | **Auth** | Sign Up with **Name** (3–20 chars: letters, digits, `_`), **4-digit PIN** and a **Server Invite Code**; Sign In with Name + PIN. `alice` maps to `alice@modsync.local` / `1234_modsync` in Supabase Auth. Sessions persist automatically across restarts. An `on_auth_user_created` trigger inserts the matching `public.users_profile` row automatically. |
 | **Header** | Signed-in home shows `@username`, a **Transfer History** button, a **Check for updates** button and **Sign Out** (signing out keeps local profiles on the device). |
-| **Update banner** | On startup (silent, offline-safe) and on demand, the app reads `app_config` (`latest_version`, `update_notes`, `update_url_*`) and compares versions numerically. If a newer version exists for this platform/ABI, a compact banner **`Update Available: vX.Y.Z`** appears at the top with **Details** and **Dismiss**. **Windows** shows **Update Now**: downloads the zip to `%TEMP%\modsync_update`, extracts it with PowerShell `Expand-Archive -Force`, stops active `bore` tunnels, launches a detached `apply_update.ps1` that waits for ModSync to exit, copies files over the install folder (keeping `bore.exe` and unrelated files), relaunches `modsync.exe` and cleans up, then exits; progress is shown (`Downloading update... 45%`, `Extracting...`, `Restarting...`) and failures offer **Open Download Page** fallback. **Android** keeps **Download Update**, opening the APK URL in the external browser. |
+| **Update banner** | On startup (silent, offline-safe) and on demand, the app reads `app_config` (`latest_version`, `update_notes`, `update_url_*`) and compares versions numerically. If a newer version exists for this platform/ABI, a compact banner **`Update Available: vX.Y.Z`** appears at the top with **Details** and **Dismiss**. **Windows** shows **Update Now**: downloads the zip to `%TEMP%\modsync_update`, extracts it with PowerShell `Expand-Archive -Force`, stops active `bore` tunnels, launches a detached plain batch `apply_update.cmd` through `cmd.exe /c` that waits for ModSync to exit, copies files over the install folder with `xcopy` retries (keeping `bore.exe` and unrelated files), writes a timestamped `update.log`, relaunches `modsync.exe` with `/D` and cleans up only on success, then exits; progress is shown (`Downloading update... 45%`, `Extracting...`, `Restarting...`) and failures offer **Open Download Page** fallback. **Android** keeps **Download Update**, opening the APK URL in the external browser. |
 | **Responsive layout** | Android: bottom `NavigationBar` with **Profiles**, **Inbox**, **Groups**. Windows/desktop: left `NavigationRail` with **Profiles**, **Inbox**, **Groups**, **Send Mod**. The Inbox icon carries a pending-count badge that updates live. |
 | **Profiles** | Local profiles stored in `shared_preferences` as a JSON list: `id`, `name`, `loader` (`Forge` / `Fabric` / `NeoForge` / `Quilt`), `mcVersion`, `folderUriOrPath`. Rename/Edit from the list card menu or the detail pencil, and Delete with confirmation from the list card menu or the detail overflow menu — deleting removes app metadata only and **never** touches the mods folder. Profile detail has a **search box + All/Enabled/Disabled filter chips**, lists `.jar` / `.jar.disabled` files, adds importable `.jar` files, toggles enable/disable (renames `.jar` ↔ `.jar.disabled`) and deletes — all through `FolderService` (SAF on Android, `dart:io` on Windows). |
 | **Inbox** | Pending `mod_recipients` rows joined in the app with `mod_transfers` and the sender's username. Each card shows the file, sender, loader, MC version, size and date, with **Accept** and **Reject**. Pull-to-refresh, tab-switch and app-resume catch-up refresh in addition to Realtime. |
@@ -101,7 +133,7 @@ Actions workflow that builds all three release artifacts.
 | **Delete Group** | Only the owner (`created_by == current user`) sees **Delete Group**. A confirmation explains that the group and its memberships are permanently deleted, and that shared mod history stays in the database but is no longer linked to any group (`on delete set null`). On confirm the group is deleted (memberships cascade), Realtime is detached first, the app pops back to Groups, refreshes and shows `Deleted group "<name>".`. |
 | **Send Mod** | `.jar` only, non-empty, max **50 MB per file** (checked when picking and again before upload; oversized files show a friendly snackbar + inline message and are never uploaded). Pick **multiple `.jar` files** at once (Android `pickFiles`, desktop multi-select, multi-file drag-and-drop) **or use a whole local Profile** (adds every enabled `.jar`, skips `.jar.disabled`, prefills loader + MC version). Files upload **sequentially** with `Uploading 2/5...` progress and disabled controls; failed files stay selected for retry and successful ones are removed. Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives each mod; never the sender) or a single **username**. Each file uploads to `mods/<transfer_id>/<file_name>` with its own `mod_transfers` + `pending` `mod_recipients` rows (the same rows as a single send). Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
 | **History** | AppBar history button opens **Transfer History**: recent sent and received transfers with **Accepted** / **Rejected** / **Pending** badges, sender/recipient (`Sent to @carol · Group` / `Received from @bob`), file name, size, date, loader and MC version. **Clear Old History** (with confirmation) removes only completed records older than 7 days for the current user: own answered `mod_recipients` rows (RLS-protected) and old sent transfers with no pending recipients (Storage object removed first). Pending transfers and anything newer stay. |
-| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with a compact **Relay Server** section (active `host:port`, **Checking...** / **Online (ms)** / **Offline / Unreachable** badge, **Recheck**, custom relay `host:port` field with inline validation, **Save**, **Reset to default**, offline hint pointing to a custom relay or manual sharing), **LAN Port** (1..65535), optional note (max 80 chars), optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips), and **Start Tunnel** — enabled on **both Android and Windows** using the pure-Dart `bore` client with automatic relay fallback. A collapsible **Or share address manually** section (`playit.gg` / `e4mc` / ZeroTier) stays available; `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4. On Android the dialog also shows a battery-optimization tip (more prominent when notifications are denied), and starting the tunnel asks for `POST_NOTIFICATIONS` gracefully on Android 13+ and runs a foreground service notification (`ModSync Tunnel active` / `<address>`). While starting, the card shows a spinner + `Starting bore tunnel...` with buttons disabled. **Active session:** live `host:port` in selectable monospace text, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
+| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with a primary **Tailscale** section at the top (auto-detects the local Tailscale IP on open with **Refresh IP**, **Tailscale Connected** badge + IP or **Tailscale Not Detected** badge with a free/no-credit-card, Wi-Fi & 4G, all-Java-versions hint, **Install Tailscale** button opening a device-aware Android/Windows confirmation, editable **Tailscale IP**, **Minecraft LAN Port** 1..65535, live `100.x.y.z:54321` preview, **Share LAN Session**, and a 3-step guide), optional note (max 80 chars), and optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips). A collapsed **Alternative Methods (playit.gg / Custom bore relay)** section keeps the **Relay Server** status/probe/custom override, **Start Tunnel** using the pure-Dart `bore` client with automatic fallback, Android `POST_NOTIFICATIONS` + foreground service battery note, and manual `playit.gg` / `e4mc` / ZeroTier address sharing; `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4. **Active session:** live `host:port` in selectable monospace text, a **Tailscale** badge when the host is `100.64.0.0/10`, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), **Need Tailscale?** device-aware install prompt, and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
 
 > **Backend:** apply `supabase/schema.sql` in the Supabase SQL Editor. It is
 > **non-destructive and idempotent**: the drop-table block at the top stays
@@ -135,13 +167,14 @@ lib/
     live_popup_queue.dart    # Dedupe (seen recipient row ids) + serial non-stacking popup queue
     realtime_events.dart     # Realtime event model + RealtimeSubscription handle
     update_service.dart      # package_info_plus / device_info_plus / url_launcher wrapper
-    windows_updater_service.dart # Windows one-click zip updater (dart:io HttpClient + PowerShell)
+    windows_updater_service.dart # Windows one-click zip updater (dart:io HttpClient + Expand-Archive + batch apply_update.cmd via cmd.exe /c)
   utils/
     app_update.dart          # Pure semver compare, URL validation, ABI selection, update resolution
     history.dart             # Pure 7-day retention helpers (cutoff, sort, old completed entries)
     ids.dart                 # UUID v4, invite code generation/normalization/validation
     lan_address.dart         # parseBoreAddress, validateLanPort, validateManualLanAddress, Required Mods sanitize/compare
     bore_relay.dart          # BoreRelay model, parseBoreRelay/list, validateBoreRelay, resolveBoreRelays, defaultBoreRelay
+    tailscale_helper.dart    # Tailscale URLs, device-aware TailscaleTarget, isTailscaleIp, local IP detection, buildLanAddress
   screens/
     auth_screen.dart         # Sign In / Sign Up (invite code only on Sign Up)
     home_shell.dart          # Header (history, updates, sign out), nav, update banner, popup host
@@ -172,11 +205,12 @@ supabase/
 test/
   folder_service_test.dart   # Phase 1 helpers + Windows file-system backend (17 tests)
   models_and_utils_test.dart # IDs/invite validation, auth identity, formatting, profiles, history helpers, errors
-  app_test.dart              # Phase 2-7 widget flows against an in-memory fake cloud
+  app_test.dart              # Phase 2-8 widget flows against an in-memory fake cloud
   app_update_test.dart       # Semver, ABI URL selection, resolveAppUpdate, popup queue
   bore_client_test.dart      # Pure-Dart bore client + relay probe/fallback against local mock sockets (framing, piping, stop)
   lan_session_test.dart      # Validators, LanSession model, Required Mods sanitize/compare + extras, ignored store, relay parsing/store, LanTunnelService
-  windows_updater_service_test.dart # Windows self-updater root/script/guard/pipeline + LAN exit hooks
+  tailscale_helper_test.dart # Tailscale IP range boundaries, buildLanAddress, download targets + host helpers
+  windows_updater_service_test.dart # Windows self-updater root/batch script/guard/pipeline + LAN exit hooks
   release_signing_test.dart  # Gradle signing/env fallback, .gitignore, CI JDK 21 + secrets, SQL + Android FGS
 .github/
   workflows/release.yml      # Builds + publishes the 3 release artifacts (JDK 21, optional keystore secrets)
@@ -193,9 +227,9 @@ android/, windows/           # Platform runners (app title/branding: ModSync; Ko
 | [`file_selector`](https://pub.dev/packages/file_selector) | `^1.1.0` | Native Windows directory picker and `.jar` file picker. |
 | [`shared_preferences`](https://pub.dev/packages/shared_preferences) | `^2.5.6` | Local profiles JSON list. |
 | [`path`](https://pub.dev/packages/path) | `^1.9.1` | Cross-platform path helpers. |
-| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.3.1+5`) for the update checker. |
+| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.4.0+6`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
-| [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL with `LaunchMode.externalApplication`. |
+| [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL and the device-aware Tailscale download URL with `LaunchMode.externalApplication`. |
 | [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
 | `flutter_launcher_icons` (dev) | `^0.14.4` | Build-time only: generates Android mipmaps/adaptive icons + Windows `.ico`. |
 
@@ -212,9 +246,12 @@ registered directly in `MainActivity.kt` through the existing Flutter embedding
 (`MethodChannel("modsync/tunnel_service")`), so there is no new dependency. The
 pure Dart tunnel forwards **Minecraft Java Edition TCP** connections only;
 relay fallback uses only `dart:io` sockets, `shared_preferences` and the
-existing Supabase client. Manual `playit.gg` / `e4mc` / ZeroTier addresses
-remain available as a fallback on every platform (`playit.gg` and ZeroTier work
-on older Minecraft Java versions too, including 1.12.2 / 1.16.4).
+existing Supabase client. Tailscale support likewise adds no packages or VPN
+code: the app only detects a local `100.64.0.0/10` IP via `dart:io` and opens
+the official Tailscale download page with the existing `url_launcher`. Manual
+`playit.gg` / `e4mc` / ZeroTier and the `bore` tunnel remain available under
+**Alternative Methods** on every platform (`playit.gg` and ZeroTier work on
+older Minecraft Java versions too, including 1.12.2 / 1.16.4).
 
 ## App icon (build-time pipeline)
 
@@ -289,7 +326,7 @@ The client credentials live in `lib/config.dart`: the project URL
      (idempotent; duplicate-object errors are swallowed). The client
      subscribes with a `group_id = <group>` filter and handles INSERT, UPDATE
      (including `is_active = false`) and DELETE events.
-   - Seeds `latest_version = 1.3.1` and Phase 7 update notes for fresh
+   - Seeds `latest_version = 1.4.0` and Phase 8 update notes for fresh
      databases only.
    - **Phase 7 (v1.3.1) optional `bore_relays` seed:** adds
      `('bore_relays', 'bore.pub:7835')` with `on conflict (key) do nothing`.
@@ -328,8 +365,8 @@ The client credentials live in `lib/config.dart`: the project URL
      limit** (the bucket upsert re-applies `file_size_limit = 52428800` = 50 MB
      on every run; Dashboard → Storage → mods → Settings also works).
    - Seeds `latest_version = 1.1.0` and Phase 4 notes with `on conflict (key) do
-     nothing` (keeps existing values; the Phase 5/7 seed above sets `1.3.1` on
-     a fresh database).
+     nothing` (keeps existing values; the Phase 5/7/8 seed above sets `1.4.0`
+     on a fresh database).
 4. **Phase 3 additions still included** (also safe to re-run):
    - Seeds `app_config` keys (only if missing):
      `latest_version`, `update_notes`,
@@ -378,18 +415,18 @@ The client credentials live in `lib/config.dart`: the project URL
    `update storage.buckets set file_size_limit = 52428800 where id = 'mods';`.
    The app also rejects files over `AppConfig.maxModFileBytes` (50 MB) before
    uploading.
-8. **Publishing an update:** push a `v1.3.1` tag (the release workflow builds
+8. **Publishing an update:** push a `v1.4.0` tag (the release workflow builds
    the 3 artifacts and publishes them), then in SQL:
    ```sql
    insert into public.app_config (key, value) values
-     ('latest_version', '1.3.1'),
-     ('update_notes', 'Phase 7: resilient bore relay fallback, custom relay override, relay reachability status, manual fallback guidance for older Minecraft Java versions.'),
+     ('latest_version', '1.4.0'),
+     ('update_notes', 'Phase 8: Tailscale is now the primary LAN hosting method across Android and Windows (Wi-Fi and 4G, all Minecraft Java versions), with bore relay/custom relay and manual playit.gg / ZeroTier methods under Alternative Methods, plus the new apply_update.cmd Windows updater.'),
      ('update_url_android_arm64', 'https://github.com/<you>/<repo>/releases/latest/download/app-arm64-v8a-release.apk'),
      ('update_url_android_armv7', 'https://github.com/<you>/<repo>/releases/latest/download/app-armeabi-v7a-release.apk'),
      ('update_url_windows', 'https://github.com/<you>/<repo>/releases/latest/download/modsync-windows-x64.zip')
    on conflict (key) do update set value = excluded.value;
    ```
-   Users on older builds see `Update Available: v1.3.1` on next launch. Bump
+   Users on older builds see `Update Available: v1.4.0` on next launch. Bump
    `version:` in `pubspec.yaml` too.
 9. **Email provider:** synthetic addresses look like `name@modsync.local` and
    cannot receive mail, so **Confirm email** must be off. Keep Email enabled.
@@ -501,16 +538,19 @@ The client credentials live in `lib/config.dart`: the project URL
      (arguments passed directly, paths single-quoted with `'` doubled).
   4. Finds the extracted folder containing `modsync.exe` (flat or nested
      wrapper folder, breadth-first).
-  5. Writes `%TEMP%\modsync_update\apply_update.ps1` (UTF-8 BOM) which waits up
-     to 60 s for the current PID to exit, copies every extracted file over the
-     install folder (overwriting matching files only; never deleting `bore.exe`
-     or unrelated user files), relaunches `modsync.exe`, and removes the temp
-     folder.
-  6. Starts the script with
-     `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <script>`
-     in `ProcessStartMode.detached`, then stops all active `bore` tunnels /
-     hosted LAN sessions (`LanTunnelService.stopAllActive()`) and calls
-     `exit(0)`.
+  5. Writes `%TEMP%\modsync_update\apply_update.cmd` (plain batch, no BOM) which:
+     logs timestamped progress/errors to `%TEMP%\modsync_update\update.log`,
+     polls `tasklist` with `timeout /t 2 /nobreak` for up to 60 s for the
+     current PID to exit, copies every extracted file over the install folder
+     with `xcopy /E /Y /I` (overwriting matching files only; never deleting
+     `bore.exe` or unrelated user files) and retries up to 5 attempts,
+     relaunches `start "" /D "%TARGET_DIR%" "%TARGET_DIR%\modsync.exe"`, and
+     removes the temp folder only after a successful copy (keeping the folder
+     and `update.log` on failure).
+  6. Starts the batch script detached with `cmd.exe /c <apply_update.cmd>` (no
+     PowerShell `apply_update.ps1` and no `-ExecutionPolicy Bypass`, reducing
+     antivirus false positives), then stops all active `bore` tunnels / hosted
+     LAN sessions (`LanTunnelService.stopAllActive()`) and calls `exit(0)`.
   - The dialog shows a progress bar and status text
     (`Downloading update... 45%`, `Extracting...`, `Restarting...`) and
     disables **Later** / blocks dismissal while working. Any download,
@@ -645,7 +685,7 @@ The client credentials live in `lib/config.dart`: the project URL
   connection (Android may drop the socket in the background and catches up on
   resume). True closed-app push notifications require a future phase adding
   Firebase Cloud Messaging (or another push provider) plus a server-side send
-  trigger/Edge Function; they are intentionally out of scope for v1.3.1.
+  trigger/Edge Function; they are intentionally out of scope for v1.4.0.
 
 ### LAN Session Sharing (pure Dart `bore` + Required Mods)
 
@@ -774,17 +814,40 @@ The client credentials live in `lib/config.dart`: the project URL
     foreground-service hook returns `false` it becomes a prominent error note,
     and the active card + success snackbar remind the user to exclude ModSync
     from battery optimization.
-- **Host LAN dialog (`group_detail_screen.dart`):** scrollable on compact
-  Android screens. **Both Android and Windows** show a compact **Relay Server**
-  section (active `host:port` with a **Checking...** / **Online (120 ms)** /
-  **Offline / Unreachable** badge, async probe when the dialog opens,
-  **Recheck** icon button, **Edit / Custom Relay** `host:port` field with inline
-  validation, **Save**, **Reset to default**, and an offline hint mentioning a
-  custom relay or **Or share address manually** with `playit.gg` / `ZeroTier`
-  for all versions including 1.12.2 / 1.16.4), LAN Port (`e.g. 54321`,
-  validated 1..65535), optional note (max 80 chars) and **Start Tunnel**; a
-  collapsible **Or share address manually** section (`playit.gg / e4mc /
-  ZeroTier`) stays available on both and is never blocked by relay status.
+- **Tailscale primary workflow (`lib/utils/tailscale_helper.dart`):**
+  - `isTailscaleIp` recognizes only IPv4 `100.64.0.0/10` (`100.64.x.x` through
+    `100.127.255.255`) and `buildLanAddress(host, port)` validates
+    `1..65535` and brackets IPv6.
+  - `detectTailscaleDownloadTarget()` returns `Android (Google Play)` /
+    `Open Google Play` / Play Store URL on Android, `Windows (PC)` /
+    `Open Download Page` / official Windows URL on Windows, and the general
+    download page elsewhere.
+  - `detectLocalTailscaleIp()` lists non-loopback IPv4 interfaces and returns
+    the first Tailscale IP (or `null` on error/absence).
+  - **Host LAN dialog** auto-runs detection on open with a **Refresh IP** icon
+    button. A detected `100.x.y.z` shows **Tailscale Connected** and prefills
+    the editable **Tailscale IP** field; otherwise **Tailscale Not Detected**
+    shows the free/no-credit-card, Wi-Fi & 4G, all-Java-versions
+    (`1.12.2`, `1.16.4`) hint. **Install Tailscale** opens a confirmation
+    dialog with **Cancel** / **Download Now** and launches the matching URL
+    with `url_launcher` (`LaunchMode.externalApplication`); a failed launch
+    shows a snackbar containing the URL. Below are **Minecraft LAN Port**
+    (hint `54321`), a live `host:port` preview, **Share LAN Session** (publishes
+    the Tailscale address through the existing LAN Realtime flow) and the
+    3-step guide: sign in to Tailscale / **Open to LAN** and note the port /
+    enter the port and **Share LAN Session**.
+  - **Active LAN session card:** shows a small **Tailscale** badge when the
+    session address host matches `isTailscaleIp`, and a **Need Tailscale?**
+    button triggers the same device-aware install dialog/launcher.
+- **Alternative Methods (`group_detail_screen.dart`):** collapsed by default
+  under **Alternative Methods (playit.gg / Custom bore relay)**. Contains the
+  existing **Relay Server** section (active `host:port` with a **Checking...** /
+  **Online (120 ms)** / **Offline / Unreachable** badge, async probe,
+  **Recheck**, custom relay field with inline validation, **Save**, **Reset to
+  default**, offline hint), the Android battery/notification note, **Start
+  Tunnel** (uses the Minecraft LAN Port above with the pure-Dart `bore` client,
+  both Android and Windows), and the **Or share address manually** subsection
+  (`playit.gg` / `e4mc` / `ZeroTier`) which is never blocked by relay status.
   Manual addresses are trimmed, reject empty input/internal spaces/newlines/bad
   ports/hosts and accept domain, IPv4 and bracketed IPv6 `host:port` forms. The
   optional **Required Mods** section has a local profile picker that prefills
@@ -817,10 +880,12 @@ The client credentials live in `lib/config.dart`: the project URL
     `required_mods`; `fetchLanSession` and Realtime payloads parse the new
     columns (missing columns degrade gracefully).
 - **Active LAN Session card:**
-  - Shows the selectable monospace `host:port`, `Hosted by @username` (resolved
-    via `users_profile`, fallback `unknown`), optional note, `loader` /
+  - Shows the selectable monospace `host:port`, a **Tailscale** badge when the
+    host part is a `100.64.0.0/10` IP, `Hosted by @username` (resolved via
+    `users_profile`, fallback `unknown`), optional note, `loader` /
     `Minecraft <version>` badges when provided, **Copy IP** (clipboard +
-    `LAN address <addr> copied.` snackbar) and host/owner-only **Stop Hosting**.
+    `LAN address <addr> copied.` snackbar), **Need Tailscale?** (device-aware
+    install prompt) and host/owner-only **Stop Hosting**.
   - When `requiredMods` is non-empty, a compact expandable **Required Mods (N)**
     section (initially expanded) shows a **Ready** badge (green, all matched) or
     **Missing X / Disabled Y** badge (red/amber), per-mod badges (matched green
@@ -874,9 +939,23 @@ The client credentials live in `lib/config.dart`: the project URL
   older request, clears requests when the session stops/disconnects, and removes
   one after **Send Missing Mods**. Requests are transient broadcast events, so
   there is no SQL migration or RLS change for this phase.
-- **Manual fallback (all platforms):** Group Detail → **Host LAN** → expand
-  **Or share address manually** (always available, even if the relay badge is
-  offline).
+- **Tailscale primary method (Android + Windows, all Minecraft Java versions):**
+  1. Install Tailscale (free, no credit card) from the in-app **Install
+     Tailscale** prompt and sign in on each device (same tailnet / Node Sharing
+     with friends).
+  2. In Minecraft, click **Open to LAN** and note the port.
+  3. In Group Detail → **Host LAN**, confirm the auto-detected **Tailscale IP**
+     (or tap **Refresh IP** / enter it manually), enter the **Minecraft LAN
+     Port**, tap **Share LAN Session**, and share the `100.x.y.z:port` address
+     from the live card (friends with Tailscale can join it directly and see a
+     **Tailscale** badge).
+  Tailscale works over Wi-Fi and 4G and supports all Minecraft Java versions
+  (including `1.12.2` and `1.16.4`).
+- **Alternative methods / manual fallback (all platforms):** Group Detail →
+  **Host LAN** → expand **Alternative Methods (playit.gg / Custom bore
+  relay)**. Use the built-in `bore` **Start Tunnel** (relay list/custom relay/
+  Reachability probe), or the **Or share address manually** subsection (always
+  available, even if the relay badge is offline).
   - **playit.gg:** create a TCP tunnel to your local Minecraft LAN port, copy
     the public `host:port` it gives you, then share it in the manual field.
   - **e4mc:** open your singleplayer world with the e4mc mod; it prints a
@@ -888,14 +967,16 @@ The client credentials live in `lib/config.dart`: the project URL
     `1.12.2` and `1.16.4`, where `e4mc` is unavailable.
   - For all manual options, start Minecraft → **Open to LAN**, note the port in
     chat, start your tunnel app, then share the public address here.
-- **Packaging / requirements:** no `bore.exe` or other binary is needed on
-  Windows or Android; the pure Dart `bore` client only makes outbound TCP
-  connections to the configured relay(s) (default `bore.pub:7835`; no unverified
-  third-party relay is hardcoded) with no router port forwarding, admin
-  privileges, VPN adapter or native plugin. `WindowsUpdaterService` still only overwrites
-  files from the release zip and preserves existing files such as a leftover
-  `bore.exe` or user data. **Minecraft Java Edition / TCP only** (no Bedrock,
-  UDP, LAN broadcast discovery or VPN functionality).
+- **Packaging / requirements:** no `bore.exe` or other binary and no VPN library
+  is bundled on Windows or Android; ModSync only detects a Tailscale IP and
+  opens the official Tailscale download page, while users install and run
+  Tailscale separately. The pure Dart `bore` client (alternative method) only
+  makes outbound TCP connections to the configured relay(s) (default
+  `bore.pub:7835`; no unverified third-party relay is hardcoded) with no router
+  port forwarding, admin privileges or native plugin. `WindowsUpdaterService`
+  overwrites only files from the release zip and preserves existing files such
+  as a leftover `bore.exe` or user data. **Minecraft Java Edition / TCP only**
+  (no Bedrock, UDP or LAN broadcast discovery).
 
 ## Phase 1 folder engine (kept and reused)
 
@@ -1021,7 +1102,7 @@ Notes:
 
 ## Tests
 
-`flutter test` runs 174 tests without touching Supabase, the internet or real
+`flutter test` runs 190 tests without touching Supabase, the internet or real
 plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
 
 - `test/folder_service_test.dart` — Phase 1 helpers, test-JAR builder and the
@@ -1038,11 +1119,11 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   config with debug fallback and fail-fast on partial config, keeps R8/resource
   shrinking + proguard, `.gitignore` ignores keystores/`key.properties`, CI uses
   JDK 21 + decodes `ANDROID_KEYSTORE_BASE64` + exports env vars and keeps all
-  three artifacts/publishing, pubspec is `1.3.1+5`, `supabase/schema.sql` has
+  three artifacts/publishing, pubspec is `1.4.0+6`, `supabase/schema.sql` has
   the `users_profile` trigger, invite-code backfill/constraint/RPC, history
   delete policy, `lan_sessions` table/grants/RLS/Realtime plus the Phase 6
   `mc_version` / `loader` / `required_mods` columns + array constraint, the
-  Phase 7 `latest_version = '1.3.1'` and idempotent
+  v1.4.0 `latest_version = '1.4.0'` and idempotent
   `('bore_relays', 'bore.pub:7835')` seed, and the Android foreground service
   manifest entries + Kotlin channel/service files contain the expected
   declarations.
@@ -1082,14 +1163,21 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   validation, ABI selection (arm64 preferred, armv7 fallback, unknown → arm64,
   Windows → windows URL), `resolveAppUpdate`, and `LivePopupQueue` dedupe /
   serial non-stacking / clear behavior.
+- `test/tailscale_helper_test.dart` — `isTailscaleIp` boundaries
+  (`100.64.0.0`..`100.127.255.255`, rejecting `100.63.x.x`, `100.128.x.x`,
+  `192.168.x.x`, malformed values), `buildLanAddress` (host:port, IPv6
+  brackets, port `1..65535` validation), Tailscale host extraction and
+  device-aware download targets (Android Play URL, Windows official URL,
+  fallback URL).
 - `test/windows_updater_service_test.dart` — `detectExtractedRoot` (flat vs
   nested wrapper folder vs missing `modsync.exe`), PowerShell literal quoting
-  and `Expand-Archive` command generation, `buildApplyScript` (paths with
-  spaces/apostrophes, PID wait loop + timeout, recursive overwrite copy that
-  never deletes the target folder or `bore.exe`, relaunch of `modsync.exe`,
-  temp cleanup), strict non-Windows platform guard (no files/network/process),
-  full download→extract→script→detached-launch pipeline with progress and BOM,
-  friendly download failures + temp cleanup, URL rejection, and
+  and `Expand-Archive` command generation, `buildApplyScript` plain batch script
+  (no PowerShell/ExecutionPolicy, `tasklist` + `timeout` bounded PID wait,
+  `xcopy /E /Y /I` with up to 5 retries, timestamped `update.log`, `%` escaping,
+  `/D` relaunch, temp cleanup only on success, failure keeps log), strict
+  non-Windows platform guard (no files/network/process), full
+  download→extract→script→`cmd.exe /c` detached-launch pipeline with progress
+  and no BOM, friendly download failures + temp cleanup, URL rejection, and
   `LanTunnelService.stopAllActive()` killing a running tunnel and running
   before-exit hooks.
 - `test/app_test.dart` — Phase 2 flows (auth, Sign Out, mobile 3-tab nav +
@@ -1102,7 +1190,7 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   Group confirm/cancel/failure/unsubscribe, sign-out channel cleanup, update
   banner/dialog/download on Android and Windows **Update Now** self-update with
   gated progress (`Downloading update... 45%`), extraction args, detached
-  PowerShell launch, `exitApp(0)` hook, and failure → **Open Download Page**
+  `cmd.exe /c apply_update.cmd` launch, `exitApp(0)` hook, and failure → **Open Download Page**
   fallback, silent startup failure, manual check messages, and launch failure.
   Phase 4 flows: overwrite conflict
   Cancel / Keep Existing / Overwrite with real temp files, multi-file batch send
@@ -1137,7 +1225,15 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   `Offline / Unreachable` plus the custom-relay/manual hint (`playit.gg` and
   ZeroTier including 1.12.2 / 1.16.4), **Reset to default** clears the override
   and falls back to the remote list, and manual address sharing still starts a
-  session while the relay is offline.
+  session while the relay is offline. Phase 8 Tailscale flows: Host LAN defaults
+  to the Tailscale section with **Alternative Methods** collapsed, no detected
+  IP shows **Install Tailscale** + free/Wi-Fi & 4G/all-Java-versions hint,
+  install dialog Cancel/Download opens the Android Play URL or Windows download
+  page with `externalApplication`, failed launch shows the URL snackbar,
+  invalid Tailscale IPs are rejected inline, detected IP prefills the field and
+  **Refresh IP** updates it, live preview and **Share LAN Session** publish the
+  `100.x.y.z:port` address, the active card shows a **Tailscale** badge only for
+  `100.64.0.0/10` hosts and **Need Tailscale?** opens the same prompt.
 
 Not covered by automated tests (needs a real device / backend): SAF folder
 pick / `pickFiles` on Android, drag-and-drop events on Windows, live Supabase
@@ -1145,8 +1241,9 @@ Realtime over WebSocket (including live delivery of the `lan_mod_request`
 broadcast between two devices), the update download browser launch, real GitHub
 Actions keystore decoding, running `supabase/schema.sql` against the live
 database, the real Android `TunnelForegroundService` + permission dialog on a
-device, a live connection to `bore.pub:7835`, and end-to-end Minecraft Java LAN
-connectivity through the tunnel.
+device, a live connection to `bore.pub:7835`, end-to-end Minecraft Java LAN
+connectivity through the tunnel, a real Tailscale install/tailnet connection
+and live Tailscale IP detection on a device.
 
 ## Troubleshooting
 
@@ -1155,8 +1252,10 @@ connectivity through the tunnel.
 | `permission denied for table …` (`42501`) or `relation "public.…" does not exist` (`42P01`) | `supabase/schema.sql` has not been applied. Run it in the SQL Editor. |
 | Realtime updates do not arrive / popup never shows | Re-run the Realtime section of `supabase/schema.sql` and verify `pg_publication_tables` lists `mod_recipients`, `mod_transfers`, `groups`, `group_members` (see query above). |
 | LAN card never updates live | Re-run `supabase/schema.sql`; confirm `supabase_realtime` lists `lan_sessions` (`select * from pg_publication_tables where tablename = 'lan_sessions';`) and RLS policy `lan_sessions_select_member` exists. |
-| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or every configured relay is down. The error lists the tried endpoints. Check internet access and retry, set a custom relay in **Host LAN → Relay Server**, or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
-| Relay badge shows **Offline / Unreachable** | Tap **Recheck**; if still offline, save a custom relay (`host:port`) or use **Or share address manually**. `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4 (e4mc is unavailable on older versions). The dialog does not block manual sharing while the relay is offline. |
+| Tailscale shows **Not Detected** | Install Tailscale from **Host LAN → Install Tailscale**, sign in on the device, connect Tailscale, then tap **Refresh IP**. You can also enter the device's `100.x.y.z` Tailscale IP manually. Tailscale is free (no credit card), works on Wi-Fi and 4G, and supports all Minecraft Java versions including 1.12.2 / 1.16.4. |
+| `Enter a valid Tailscale IP (100.x.y.z).` | Tailscale IPs are in the CGNAT range `100.64.0.0/10` (`100.64.x.x`–`100.127.x.x`). Use the IP shown in the Tailscale app; `192.168.x.x` and other LAN IPs are rejected here (use the manual address or `bore` Alternative Methods instead). |
+| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or every configured relay is down. The error lists the tried endpoints. Check internet access and retry, set a custom relay in **Host LAN → Alternative Methods → Relay Server**, or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
+| Relay badge shows **Offline / Unreachable** | Open **Alternative Methods (playit.gg / Custom bore relay)** and tap **Recheck**; if still offline, save a custom relay (`host:port`) or use **Or share address manually**. `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4 (e4mc is unavailable on older versions). The dialog does not block manual sharing while the relay is offline. |
 | App ignores `app_config.bore_relays` | Ensure the row exists in `app_config` (`insert into public.app_config (key, value) values ('bore_relays', 'bore.pub:7835') on conflict (key) do nothing;`), use comma/newline-separated `host:port` entries, and remember a saved custom relay overrides the remote list. Missing rows/network errors fall back to the custom relay then `bore.pub:7835`. |
 | *"This bore server requires authentication (challenge)…"* | The relay requires auth, which ModSync's pure Dart client does not support; ModSync automatically tries the next configured relay if one exists, otherwise use a custom relay that supports bore or a manual address. |
 | Android tunnel dies when switching to Minecraft | Keep the ongoing `ModSync Tunnel active` notification enabled and exclude ModSync from battery optimization (Settings → Apps → ModSync → Battery → Unrestricted). If notification permission was denied the tunnel still runs, but the system may kill it in the background. |
@@ -1167,7 +1266,7 @@ connectivity through the tunnel.
 | Host never sees a friend's missing-mod request | Requests use the transient Supabase Realtime broadcast `lan_mod_request` on `modsync:lan_requests:<group_id>`; the host must have the group's detail screen open with the active LAN session and both devices online. No SQL change is required. |
 | **Stop Hosting** missing | Only the current session host or the group owner can stop a LAN session. |
 | *"Could not start LAN session: … another row violates row-level security"* | Apply the Phase 5/6 `lan_sessions` policies from `supabase/schema.sql`; only group members can insert/update as themselves. |
-| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.3.1`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
+| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.4.0`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
 | *"Could not find the function public.join_group_by_code"* | Run `supabase/schema.sql`. |
 | *"No invite code is configured on the server"* / *"Invalid invite code."* | Check `app_config.invite_code`; comparison is case-sensitive and trimmed. |
 | *"That name is taken"* / *"That name is already registered"* | `users_profile.username` is unique (case-insensitive). Pick another name or sign in with the PIN. |
@@ -1184,7 +1283,7 @@ connectivity through the tunnel.
 | Group join says *"No group found with invite code …"* | Codes are 5 characters, trimmed + upper-cased; the invite code may have been regenerated by the owner. |
 | No notification when the app is closed | Expected: only Supabase Realtime while the app runs. Closed-app push needs a future FCM/Firebase phase. |
 | Windows **Update Now** fails to download/extract | The dialog shows the reason inline (e.g. HTTP status, network error, invalid zip) and cleans `%TEMP%\modsync_update`; use **Open Download Page** and extract the zip manually, then retry later. |
-| Windows Update Now does nothing after **Restarting...** | The detached `apply_update.ps1` waits up to 60 s for ModSync to exit, then copies files and relaunches `modsync.exe`. Check `%TEMP%\modsync_update\` (auto-removed on success) or run ModSync as a user who can write the install folder (avoid Program Files if not permitted). |
+| Windows Update Now does nothing after **Restarting...** | The detached batch `apply_update.cmd` (via `cmd.exe /c`) waits up to 60 s for ModSync to exit, copies files with `xcopy` retries, logs to `%TEMP%\modsync_update\update.log`, and relaunches `modsync.exe`. On failure the temp folder and `update.log` are kept for troubleshooting (auto-removed on success); run ModSync as a user who can write the install folder (avoid Program Files if not permitted). |
 | Install folder update loses nothing | The apply script only overwrites files present in the new zip; `bore.exe` and unrelated user files are never deleted. |
 
 ## Out of scope
@@ -1195,14 +1294,15 @@ connectivity through the tunnel.
 - In-app APK download/install (updates open the download URL in the browser).
 - Syncing local profiles between devices; profiles stay in `shared_preferences`.
 - True background / closed-app push notifications: no Firebase or FCM is
-  integrated in v1.3.1. Realtime popups only work while the app is running;
+  integrated in v1.4.0. Realtime popups only work while the app is running;
   closed-app notifications require a future Firebase Cloud Messaging (FCM)
   phase with a server-side push sender.
 - Real byte-level upload progress or resumable uploads (the batch UI reports
   `Uploading n/total...` per file, and each file is capped at 50 MB).
-- Bundling or auto-updating `bore.exe` in the repository/CI (no longer needed:
-  the pure Dart `bore` client hosts on Android and Windows); VPN drivers, admin
-  privileges, native plugins, authenticated bore relays, and UDP/broadcast
-  forwarding are intentionally out of scope — LAN Session Sharing only runs a
-  user-space `bore` TCP tunnel (Minecraft Java Edition) or shares a manual
-  address.
+- Bundling or auto-updating `bore.exe` or Tailscale in the repository/CI (no
+  longer needed: the pure Dart `bore` client hosts on Android and Windows, and
+  Tailscale is a separate user-installed app opened via the official download
+  URL); built-in VPN drivers, admin privileges, native plugins, authenticated
+  bore relays, and UDP/broadcast forwarding are intentionally out of scope —
+  ModSync detects/helps install Tailscale, runs a user-space `bore` TCP tunnel
+  as an alternative (Minecraft Java Edition), or shares a manual address.

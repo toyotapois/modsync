@@ -78,7 +78,7 @@ void main() {
     });
   });
 
-  group('PowerShell script generation', () {
+  group('Batch apply script generation', () {
     test('quotes PowerShell single-quoted literals safely', () {
       expect(
         WindowsUpdaterService.quotePowerShellLiteral(
@@ -116,7 +116,7 @@ void main() {
     });
 
     test(
-      'apply script waits for the PID, preserves bore.exe, relaunches and cleans up',
+      'batch apply script waits for the PID, retries copies, logs, relaunches and cleans up',
       () {
         final script = WindowsUpdaterService.buildApplyScript(
           pid: 9876,
@@ -127,62 +127,71 @@ void main() {
               r'C:\Users\Jane Doe\AppData\Local\Temp\modsync_update',
         );
 
-        // PID wait loop with timeout (60 s -> 240 * 250 ms).
-        expect(script, contains(r'$targetPid = 9876'));
-        expect(script, contains(r'Get-Process -Id $targetPid'));
-        expect(script, contains(r'while ($attempts -lt 240)'));
-        expect(script, contains(r'Start-Sleep -Milliseconds 250'));
-        expect(script, contains('ErrorActionPreference'));
-
-        // Paths with spaces stay inside single-quoted literals.
-        expect(script, contains(r"$target = 'C:\Program Files\ModSync Test'"));
+        expect(script, startsWith('@echo off\r\n'));
+        expect(script, contains('setlocal EnableExtensions'));
+        expect(script, contains(r'set "TARGET_PID=9876"'));
+        expect(script, contains(r'set "SOURCE_DIR='));
         expect(
           script,
-          contains(
-            r"$source = 'C:\Users\Jane Doe\AppData\Local\Temp\modsync_update\extracted\modsync-windows-x64'",
-          ),
+          contains(r'set "TARGET_DIR=C:\Program Files\ModSync Test"'),
         );
         expect(
           script,
           contains(
-            r"$updateRoot = 'C:\Users\Jane Doe\AppData\Local\Temp\modsync_update'",
+            r'set "UPDATE_ROOT=C:\Users\Jane Doe\AppData\Local\Temp\modsync_update"',
           ),
         );
+        expect(script, contains(r'set "LOG=%UPDATE_ROOT%\update.log"'));
+        expect(script, isNot(contains('powershell')));
+        expect(script, isNot(contains('ExecutionPolicy')));
 
-        // Recursive copy overwrites matching files only; no target deletions.
+        // Bounded PID wait using tasklist + timeout.
+        expect(script, contains('tasklist /FI "PID eq %TARGET_PID%" /NH'));
+        expect(script, contains('timeout /t 2 /nobreak >nul'));
+        expect(script, contains(':pid_timeout'));
+
+        // Timestamped log lines and copy retry loop.
+        expect(script, contains('[%DATE% %TIME%]'));
         expect(
           script,
-          contains(r'Get-ChildItem -LiteralPath $source -Recurse -Force -File'),
+          contains('xcopy "%SOURCE_DIR%\\*" "%TARGET_DIR%\\" /E /Y /I'),
         );
-        expect(script, contains(r'Copy-Item -LiteralPath $_.FullName'));
-        expect(script, contains(r'-Destination $destination -Force'));
-        expect(script, contains('bore.exe'));
-        expect(script, contains('nothing is deleted'));
+        expect(script, contains('set /a COPY_ATTEMPT+=1'));
+        expect(script, contains('if %COPY_ATTEMPT% GEQ 5 goto copy_failed'));
+        expect(script, contains(':copy_retry'));
+
+        // Relaunch with /D and clean up only the temp folder on success.
+        expect(
+          script,
+          contains('start "" /D "%TARGET_DIR%" "%TARGET_DIR%\\modsync.exe"'),
+        );
+        expect(script, contains('rd /s /q "%UPDATE_ROOT%"'));
+        expect(script, contains(':copy_failed'));
+        expect(script, contains('Keeping update.log for details'));
         expect(script, isNot(contains(r'Remove-Item -LiteralPath $target')));
-        expect(script, isNot(contains(r'Remove-Item -Recurse -Force $target')));
-
-        // Relaunch modsync.exe and clean up only the temp update folder.
-        expect(script, contains(r"Join-Path $target 'modsync.exe'"));
-        expect(script, contains(r'Start-Process -FilePath $exePath'));
-        expect(
-          script,
-          contains(r'Remove-Item -LiteralPath $updateRoot -Recurse -Force'),
-        );
       },
     );
 
-    test('escapes single quotes in paths with apostrophes', () {
-      final script = WindowsUpdaterService.buildApplyScript(
-        pid: 1,
-        sourceDirectory: r"C:\Users\O'Brien\Temp\extracted",
-        targetDirectory: r"C:\Users\O'Brien\ModSync",
-        updateRootPath: r"C:\Users\O'Brien\Temp\modsync_update",
-        waitTimeoutSeconds: 10,
-      );
-      expect(script, contains(r"$target = 'C:\Users\O''Brien\ModSync'"));
-      expect(script, contains(r"$source = 'C:\Users\O''Brien\Temp\extracted'"));
-      expect(script, contains(r'while ($attempts -lt 40)'));
-    });
+    test(
+      'escapes percent signs in batch paths and respects custom retries',
+      () {
+        final script = WindowsUpdaterService.buildApplyScript(
+          pid: 1,
+          sourceDirectory: r'C:\Users\100%\Temp\extracted',
+          targetDirectory: r'C:\Users\100%\ModSync',
+          updateRootPath: r'C:\Users\100%\Temp\modsync_update',
+          waitTimeoutSeconds: 10,
+          maxCopyAttempts: 3,
+        );
+        expect(script, contains(r'set "TARGET_DIR=C:\Users\100%%\ModSync"'));
+        expect(
+          script,
+          contains(r'set "SOURCE_DIR=C:\Users\100%%\Temp\extracted"'),
+        );
+        expect(script, contains('if %COPY_ATTEMPT% GEQ 3 goto copy_failed'));
+        expect(script, contains('Waiting up to 10s'));
+      },
+    );
   });
 
   group('WindowsUpdaterService platform guard', () {
@@ -332,27 +341,26 @@ void main() {
 
         final scriptFile = File(service.scriptPath);
         expect(scriptFile.existsSync(), isTrue);
-        // UTF-8 BOM so Windows PowerShell 5.1 reads non-ASCII paths correctly.
-        expect(scriptFile.readAsBytesSync().take(3).toList(), <int>[
-          0xEF,
-          0xBB,
-          0xBF,
-        ]);
+        expect(p.basename(scriptFile.path), 'apply_update.cmd');
+        expect(
+          File(p.join(rootPath, 'apply_update.ps1')).existsSync(),
+          isFalse,
+        );
+        // No UTF-8 BOM: cmd.exe must read `@echo off` as the first line.
+        expect(
+          scriptFile.readAsBytesSync().take(3).toList(),
+          isNot(<int>[0xEF, 0xBB, 0xBF]),
+        );
         final script = scriptFile.readAsStringSync();
-        expect(script, contains(r'$targetPid = 4242'));
-        expect(script, contains(r"$target = 'C:\Program Files\ModSync Test'"));
-        expect(script, contains(r'$source = '));
+        expect(script, contains(r'set "TARGET_PID=4242"'));
+        expect(
+          script,
+          contains(r'set "TARGET_DIR=C:\Program Files\ModSync Test"'),
+        );
+        expect(script, contains(r'set "SOURCE_DIR='));
 
-        expect(launchedExe, 'powershell.exe');
-        expect(launchedArgs, <String>[
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-File',
-          service.scriptPath,
-        ]);
+        expect(launchedExe, 'cmd.exe');
+        expect(launchedArgs, <String>['/c', service.scriptPath]);
         expect(launchedMode, ProcessStartMode.detached);
       },
     );

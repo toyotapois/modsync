@@ -1,7 +1,7 @@
 -- ============================================================================
--- ModSync - Supabase schema for Phase 7 v1.3.1 (adds the optional app_config
--- `bore_relays` list for resilient bore fallback on top of Phase 6's pure Dart
--- bore hosting, Android foreground service, Required Mods metadata
+-- ModSync - Supabase schema for Phase 8 v1.4.0 (Tailscale-first LAN hosting on
+-- top of the optional app_config `bore_relays` fallback list, Phase 6's pure
+-- Dart bore hosting, Android foreground service, Required Mods metadata
 -- mc_version / loader / required_mods, Phase 5 lan_sessions table/RLS/Realtime,
 -- Phase 4 users_profile trigger, invite_code hardening + backfill + generator,
 -- history-cleanup delete policy and everything from Phases 2-3).
@@ -310,8 +310,8 @@ end $$;
 insert into public.app_config (key, value)
 values
   ('invite_code', 'MODSYNC'),
-  ('latest_version', '1.3.1'),
-  ('update_notes', 'Phase 7: resilient bore relay fallback, custom relay override, relay reachability status, manual fallback guidance for older Minecraft Java versions.'),
+  ('latest_version', '1.4.0'),
+  ('update_notes', 'Phase 8: Tailscale is now the primary LAN hosting method across Android and Windows (Wi-Fi and 4G, all Minecraft Java versions), with bore relay/custom relay and manual playit.gg / ZeroTier methods under Alternative Methods, plus the new apply_update.cmd Windows updater.'),
   ('update_url_android_arm64',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-arm64-v8a-release.apk'),
   ('update_url_android_armv7',
@@ -320,7 +320,7 @@ values
    'https://github.com/toyotapois/modsync/releases/latest/download/modsync-windows-x64.zip')
 on conflict (key) do nothing;
 
--- Phase 7 (v1.3.1): optional bore relay fallback list. Comma- or
+-- Phase 7 (v1.3.1, kept in v1.4.0): optional bore relay fallback list. Comma- or
 -- newline-separated `host:port` endpoints tried in order after the user's
 -- custom relay (if any) and before the built-in bore.pub:7835 default. Invalid
 -- entries are skipped by the app; the row is optional and idempotent.
