@@ -1,10 +1,22 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
+import 'dart:io' show Platform;
 
-import 'package:path/path.dart' as p;
+import 'android_tunnel_foreground_service.dart';
+import 'bore_client.dart';
 
-import '../utils/lan_address.dart';
+/// Builds a [BoreClient] for a local port (injectable for tests).
+typedef BoreClientFactory =
+    BoreClient Function({
+      required int localPort,
+      String? host,
+      int? controlPort,
+    });
+
+/// Starts the Android foreground tunnel notification for [address].
+typedef TunnelForegroundServiceStart = Future<bool> Function(String address);
+
+/// Stops the Android foreground tunnel notification.
+typedef TunnelForegroundServiceStop = Future<void> Function();
 
 /// A user-facing failure from [LanTunnelService].
 class LanTunnelException implements Exception {
@@ -16,248 +28,257 @@ class LanTunnelException implements Exception {
   String toString() => message;
 }
 
-/// Starts the built-in `bore` TCP tunnel on Windows:
+/// Hosts a Minecraft LAN port through the pure-Dart `bore` TCP client on BOTH
+/// Android and Windows (no `bore.exe` process is spawned).
 ///
-///     bore local <port> --to bore.pub
-///
-/// Only Windows ever spawns a process. On Android (and other platforms) this
-/// service refuses to spawn anything; manual address sharing still works.
-///
-/// Binary lookup order on Windows:
-/// 1. `bore.exe` next to `modsync.exe` (`Platform.resolvedExecutable` dir).
-/// 2. `bore.exe` / `bore` on the system `PATH`.
+/// * `start(port)` connects to `bore.pub:7835`, gets `<host>:<assignedPort>`
+///   and keeps forwarding player connections to `127.0.0.1:<port>`.
+/// * On Android it starts a lightweight foreground service notification so the
+///   OS keeps the tunnel alive while the user switches to Minecraft. If
+///   notification permission is denied the tunnel still runs and
+///   [foregroundServiceGranted] is `false`.
+/// * Static [stopAllActive] / before-exit hooks are kept so the Windows
+///   self-updater can stop tunnels cleanly before `exit(0)`.
 class LanTunnelService {
   LanTunnelService({
-    Duration timeout = const Duration(seconds: 15),
-    Future<Process> Function(String executable, List<String> arguments)?
-    processStarter,
-    Future<String?> Function()? boreExecutableResolver,
-    bool? isWindows,
-    String? resolvedExecutable,
-    Map<String, String>? environment,
-  }) : _timeout = timeout,
-       _processStarter = processStarter ?? _defaultProcessStarter,
-       _boreExecutableResolver = boreExecutableResolver,
-       _isWindowsOverride = isWindows,
-       _resolvedExecutable = resolvedExecutable,
-       _environment = environment;
+    this.host = 'bore.pub',
+    this.controlPort = 7835,
+    this.handshakeTimeout = const Duration(seconds: 15),
+    BoreClientFactory? boreClientFactory,
+    TunnelForegroundServiceStart? foregroundServiceStart,
+    TunnelForegroundServiceStop? foregroundServiceStop,
+  }) : _boreClientFactory = boreClientFactory,
+       _foregroundServiceStart = foregroundServiceStart,
+       _foregroundServiceStop = foregroundServiceStop;
 
-  final Duration _timeout;
-  final Future<Process> Function(String executable, List<String> arguments)
-  _processStarter;
-  final Future<String?> Function()? _boreExecutableResolver;
-  final bool? _isWindowsOverride;
-  final String? _resolvedExecutable;
-  final Map<String, String>? _environment;
+  final String host;
+  final int controlPort;
+  final Duration handshakeTimeout;
+  final BoreClientFactory? _boreClientFactory;
+  final TunnelForegroundServiceStart? _foregroundServiceStart;
+  final TunnelForegroundServiceStop? _foregroundServiceStop;
 
-  Process? _process;
-  StreamSubscription<String>? _stdoutSub;
-  StreamSubscription<String>? _stderrSub;
+  BoreClient? _client;
   String? _address;
+  bool _starting = false;
+  bool _running = false;
+  int _generation = 0;
+  bool? _foregroundServiceGranted;
 
-  static Future<Process> _defaultProcessStarter(
-    String executable,
-    List<String> arguments,
-  ) {
-    return Process.start(executable, arguments, runInShell: false);
+  /// Invoked when the control connection drops unexpectedly while hosting.
+  /// The service has already been stopped/cleaned up before this runs.
+  void Function(String reason)? onUnexpectedDisconnect;
+
+  static final Set<LanTunnelService> _runningServices = <LanTunnelService>{};
+  static final Set<Future<void> Function()> _beforeExitHooks =
+      <Future<void> Function()>{};
+
+  /// Registers a best-effort cleanup hook (for example removing an active
+  /// hosted LAN session row) that runs before the app exits for an update.
+  static void registerBeforeExitHook(Future<void> Function() hook) {
+    _beforeExitHooks.add(hook);
   }
 
-  /// True only on Windows (or when overridden in tests). Android never spawns.
-  bool get isWindows => _isWindowsOverride ?? Platform.isWindows;
+  static void unregisterBeforeExitHook(Future<void> Function() hook) {
+    _beforeExitHooks.remove(hook);
+  }
 
-  /// True while a `bore.exe` child process is owned by this service.
-  bool get isRunning => _process != null;
-
-  /// The live `bore.pub:<port>` address once [start] succeeded.
-  String? get address => _address;
-
-  /// Directory containing the running executable (`modsync.exe`).
-  String get _executableDirectory =>
-      p.dirname(_resolvedExecutable ?? Platform.resolvedExecutable);
-
-  Map<String, String> get _env => _environment ?? Platform.environment;
-
-  /// Finds `bore.exe` next to the app first, then checks `PATH` for
-  /// `bore.exe` / `bore`. Returns `null` when nothing is found or on a
-  /// non-Windows platform.
-  Future<String?> findBoreExecutable() async {
-    if (!isWindows) return null;
-    final resolver = _boreExecutableResolver;
-    if (resolver != null) return resolver();
-
-    final local = File(p.join(_executableDirectory, 'bore.exe'));
-    try {
-      if (await local.exists()) return local.path;
-    } catch (_) {
-      // Fall through to PATH lookup.
-    }
-
-    final rawPath = _env['PATH'] ?? _env['Path'] ?? '';
-    if (rawPath.isEmpty) return null;
-    final separator = isWindows ? ';' : ':';
-    for (final entry in rawPath.split(separator)) {
-      final dir = entry.trim().replaceAll('"', '');
-      if (dir.isEmpty) continue;
-      for (final name in const <String>['bore.exe', 'bore']) {
-        final candidate = File(p.join(dir, name));
-        try {
-          if (await candidate.exists()) return candidate.path;
-        } catch (_) {
-          // Ignore unreadable PATH entries.
-        }
+  /// Stops every active pure-Dart tunnel and runs registered exit hooks.
+  /// Used before the Windows self-updater restarts ModSync.
+  static Future<void> stopAllActive() async {
+    for (final service in List<LanTunnelService>.of(_runningServices)) {
+      try {
+        await service.stop();
+      } catch (_) {
+        // Best effort; exit is imminent.
       }
     }
-    return null;
+    for (final hook in List<Future<void> Function()>.of(_beforeExitHooks)) {
+      try {
+        await hook();
+      } catch (_) {
+        // Best effort; exit is imminent.
+      }
+    }
   }
 
-  /// Starts `bore local <port> --to bore.pub` and waits for it to print a
-  /// `bore.pub:<port>` address (max [_timeout], default 15 seconds).
-  ///
-  /// On timeout, early exit or any failure the child process is killed before
-  /// throwing [LanTunnelException].
-  Future<String> start({required int port}) async {
-    if (!isWindows) {
-      throw const LanTunnelException(
-        'Built-in bore tunneling is only available on Windows. On this device '
-        'share a manual address from playit.gg, e4mc or ZeroTier instead.',
+  /// True while any [LanTunnelService] owns an active tunnel.
+  static bool get hasActiveTunnels => _runningServices.isNotEmpty;
+
+  /// True once the bore handshake succeeded and the control loop is running.
+  bool get isRunning => _running;
+
+  /// True while a handshake / tunnel start is in progress.
+  bool get isStarting => _starting;
+
+  /// The live `<host>:<port>` address once [start] succeeded.
+  String? get address => _address;
+
+  /// Whether the Android foreground notification is visible after [start]:
+  /// `true` granted, `false` denied/unavailable, `null` on non-Android or
+  /// before starting.
+  bool? get foregroundServiceGranted => _foregroundServiceGranted;
+
+  BoreClient _createClient(int localPort) {
+    final factory = _boreClientFactory;
+    if (factory != null) {
+      return factory(
+        localPort: localPort,
+        host: host,
+        controlPort: controlPort,
       );
     }
+    return BoreClient(
+      localPort: localPort,
+      host: host,
+      controlPort: controlPort,
+      handshakeTimeout: handshakeTimeout,
+    );
+  }
+
+  /// Starts the pure-Dart bore tunnel for [port] (1..65535) and returns the
+  /// assigned public address (`<host>:<assignedPort>`).
+  ///
+  /// Guards against concurrent starts; throws [LanTunnelException] with a
+  /// friendly message when the server is unreachable, rejects the handshake or
+  /// the tunnel is stopped mid-start.
+  Future<String> start({required int port}) async {
     if (port < 1 || port > 65535) {
       throw const LanTunnelException('The port must be between 1 and 65535.');
     }
-    await stop();
-
-    final executable = await findBoreExecutable();
-    if (executable == null) {
+    if (_starting || _running || _client != null) {
       throw const LanTunnelException(
-        'bore.exe was not found. Place bore.exe next to modsync.exe (or on '
-        'your PATH) and try again. You can also share a manual address from '
-        'playit.gg, e4mc or ZeroTier instead.',
+        'A tunnel is already starting or running. Stop it before starting '
+        'another.',
       );
     }
+    _starting = true;
+    final generation = ++_generation;
+    _foregroundServiceGranted = null;
+    final client = _createClient(port);
+    _client = client;
+    _runningServices.add(this);
 
-    Process process;
     try {
-      process = await _processStarter(executable, <String>[
-        'local',
-        '$port',
-        '--to',
-        'bore.pub',
-      ]);
+      final assigned = await client.start(
+        onUnexpectedDisconnect: (reason) {
+          _handleClientUnexpectedDisconnect(client, generation, reason);
+        },
+      );
+      if (generation != _generation || !_starting || _client != client) {
+        try {
+          await client.stop();
+        } catch (_) {}
+        await _stopForegroundService();
+        throw const LanTunnelException('Tunnel stopped.');
+      }
+      _address = assigned;
+      _running = true;
+      _starting = false;
+
+      bool? granted;
+      final startHook = _foregroundServiceStart;
+      if (startHook != null) {
+        try {
+          granted = await startHook(assigned);
+        } catch (_) {
+          granted = false;
+        }
+      } else if (Platform.isAndroid) {
+        granted = await AndroidTunnelForegroundService.start(assigned);
+      }
+      if (generation != _generation || _client != client) {
+        try {
+          await client.stop();
+        } catch (_) {}
+        await _stopForegroundService();
+        throw const LanTunnelException('Tunnel stopped.');
+      }
+      _foregroundServiceGranted = granted;
+      return assigned;
     } catch (error) {
-      throw LanTunnelException('Could not start bore.exe: $error');
-    }
-    _process = process;
-
-    final completer = Completer<String>();
-    final stderrLines = <String>[];
-
-    void handleLine(String line, {required bool isError}) {
-      if (isError && stderrLines.length < 20) stderrLines.add(line.trim());
-      final parsed = parseBoreAddress(line);
-      if (parsed != null && !completer.isCompleted) {
-        completer.complete(parsed);
+      if (_client == client) {
+        _client = null;
+        _running = false;
+        _starting = false;
+        _address = null;
+        _foregroundServiceGranted = null;
+        _runningServices.remove(this);
       }
-    }
-
-    _stdoutSub = process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen((line) => handleLine(line, isError: false), onError: (_) {});
-    _stderrSub = process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen((line) => handleLine(line, isError: true), onError: (_) {});
-
-    String excerpt() {
-      final text = stderrLines
-          .where((line) => line.isNotEmpty)
-          .join(' | ')
-          .trim();
-      if (text.length <= 300) return text;
-      return '${text.substring(0, 300)}...';
-    }
-
-    unawaited(
-      process.exitCode.then(
-        (code) {
-          if (!completer.isCompleted) {
-            final detail = excerpt();
-            completer.completeError(
-              LanTunnelException(
-                'bore exited before sharing an address (exit code $code).'
-                '${detail.isEmpty ? '' : ' bore said: $detail'}',
-              ),
-            );
-          }
-        },
-        onError: (_) {
-          if (!completer.isCompleted) {
-            completer.completeError(
-              const LanTunnelException(
-                'bore exited before sharing an address.',
-              ),
-            );
-          }
-        },
-      ),
-    );
-
-    final timeoutLabel = _timeout.inSeconds > 0
-        ? '${_timeout.inSeconds}s'
-        : '${_timeout.inMilliseconds}ms';
-    final timer = Timer(_timeout, () {
-      if (!completer.isCompleted) {
-        final detail = excerpt();
-        completer.completeError(
-          LanTunnelException(
-            'Timed out after $timeoutLabel waiting for bore to share a '
-            'bore.pub:<port> address.'
-            '${detail.isEmpty ? '' : ' bore said: $detail'}',
-          ),
-        );
-      }
-    });
-
-    try {
-      final address = await completer.future;
-      timer.cancel();
-      _address = address;
-      return address;
-    } catch (_) {
-      timer.cancel();
-      await stop();
-      rethrow;
+      try {
+        await client.stop();
+      } catch (_) {}
+      await _stopForegroundService();
+      if (error is LanTunnelException) rethrow;
+      if (error is BoreException) throw LanTunnelException(error.message);
+      throw LanTunnelException('Could not start the bore tunnel: $error');
     }
   }
 
-  /// Kills the child process (if any) and resets state. Safe to call at any
-  /// time, including when nothing is running.
-  Future<void> stop() async {
-    final process = _process;
-    _process = null;
+  void _handleClientUnexpectedDisconnect(
+    BoreClient client,
+    int generation,
+    String reason,
+  ) {
+    if (generation != _generation || _client != client) return;
+    _generation++;
+    _client = null;
+    _running = false;
+    _starting = false;
     _address = null;
-    final outSub = _stdoutSub;
-    final errSub = _stderrSub;
-    _stdoutSub = null;
-    _stderrSub = null;
+    _foregroundServiceGranted = null;
+    _runningServices.remove(this);
+    unawaited(_cleanupAfterUnexpectedDisconnect(client, reason));
+  }
+
+  Future<void> _cleanupAfterUnexpectedDisconnect(
+    BoreClient client,
+    String reason,
+  ) async {
     try {
-      await outSub?.cancel();
-    } catch (_) {
-      // Ignore stream teardown errors.
-    }
-    try {
-      await errSub?.cancel();
-    } catch (_) {
-      // Ignore stream teardown errors.
-    }
-    if (process != null) {
+      await client.stop();
+    } catch (_) {}
+    await _stopForegroundService();
+    final callback = onUnexpectedDisconnect;
+    if (callback != null) {
       try {
-        process.kill();
+        callback(reason);
       } catch (_) {
-        // The process may already have exited.
+        // Listener errors must not escape into socket callbacks.
       }
     }
+  }
+
+  Future<void> _stopForegroundService() async {
+    try {
+      final hook = _foregroundServiceStop;
+      if (hook != null) {
+        await hook();
+      } else {
+        await AndroidTunnelForegroundService.stop();
+      }
+    } catch (_) {
+      // Best effort only.
+    }
+  }
+
+  /// Stops the tunnel, any in-flight start and the Android foreground service.
+  /// Idempotent and safe to call repeatedly.
+  Future<void> stop() async {
+    _generation++;
+    final client = _client;
+    _client = null;
+    _running = false;
+    _starting = false;
+    _address = null;
+    _foregroundServiceGranted = null;
+    _runningServices.remove(this);
+    if (client != null) {
+      try {
+        await client.stop();
+      } catch (_) {}
+    }
+    await _stopForegroundService();
   }
 
   /// Alias for [stop], used when the owning screen is disposed.

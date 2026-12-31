@@ -79,8 +79,8 @@ void main() {
       },
     );
 
-    test('pubspec version is bumped to 1.2.0+3', () {
-      expect(pubspec, contains('version: 1.2.0+3'));
+    test('pubspec version is bumped to 1.3.0+4', () {
+      expect(pubspec, contains('version: 1.3.0+4'));
     });
 
     test('schema hardens users_profile, triggers, invite codes and history', () {
@@ -173,6 +173,57 @@ void main() {
           'alter publication supabase_realtime add table public.lan_sessions',
         ),
       );
+
+      // Phase 6 (v1.3.0): optional metadata + Required Mods columns/constraint.
+      expect(schema, contains('add column if not exists mc_version text'));
+      expect(schema, contains('add column if not exists loader text'));
+      expect(
+        schema,
+        contains(
+          "add column if not exists required_mods jsonb not null default '[]'::jsonb",
+        ),
+      );
+      expect(schema, contains('lan_sessions_required_mods_is_array'));
+      expect(schema, contains("jsonb_typeof(required_mods) = 'array'"));
+      expect(schema, contains("('latest_version', '1.3.0')"));
+    });
+
+    test('Android foreground service manifest + Kotlin files are present', () {
+      final manifest = _read('android/app/src/main/AndroidManifest.xml');
+      expect(manifest, contains('android.permission.FOREGROUND_SERVICE'));
+      expect(
+        manifest,
+        contains('android.permission.FOREGROUND_SERVICE_DATA_SYNC'),
+      );
+      expect(manifest, contains('android.permission.POST_NOTIFICATIONS'));
+      expect(manifest, contains('android:name=".TunnelForegroundService"'));
+      expect(manifest, contains('android:exported="false"'));
+      expect(manifest, contains('android:foregroundServiceType="dataSync"'));
+
+      final mainActivity = _read(
+        'android/app/src/main/kotlin/com/modsync/app/MainActivity.kt',
+      );
+      expect(mainActivity, contains('modsync/tunnel_service'));
+      expect(mainActivity, contains('"startService"'));
+      expect(mainActivity, contains('"stopService"'));
+      expect(mainActivity, contains('isNotificationPermissionGranted'));
+      expect(mainActivity, contains('POST_NOTIFICATIONS'));
+      expect(mainActivity, contains('onRequestPermissionsResult'));
+      expect(mainActivity, contains('TIRAMISU'));
+
+      final service = _read(
+        'android/app/src/main/kotlin/com/modsync/app/TunnelForegroundService.kt',
+      );
+      expect(service, contains('class TunnelForegroundService : Service()'));
+      expect(service, contains('ModSync Tunnel active'));
+      expect(service, contains('NotificationChannel'));
+      expect(service, contains('IMPORTANCE_LOW'));
+      expect(service, contains('PendingIntent.FLAG_IMMUTABLE'));
+      expect(service, contains('FOREGROUND_SERVICE_TYPE_DATA_SYNC'));
+      expect(service, contains('UPSIDE_DOWN_CAKE'));
+      expect(service, contains('START_NOT_STICKY'));
+      expect(service, contains('override fun onTimeout('));
+      expect(service, contains('stopSelf()'));
     });
   });
 }

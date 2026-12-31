@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config.dart';
 import '../models/cloud_models.dart';
+import '../models/lan_mod_request.dart';
 import '../models/lan_session.dart';
 import '../models/mod_profile.dart';
 import '../utils/app_update.dart';
@@ -729,7 +730,8 @@ class CloudService extends ChangeNotifier {
   // --- LAN session sharing --------------------------------------------------
 
   static const String _lanSessionColumns =
-      'group_id, host_id, address, note, is_active, updated_at';
+      'group_id, host_id, address, note, is_active, updated_at, '
+      'mc_version, loader, required_mods';
 
   /// The current LAN session row for [groupId], or `null` when nobody shares
   /// one. RLS only returns rows to members of the group.
@@ -745,13 +747,18 @@ class CloudService extends ChangeNotifier {
 
   /// Creates or replaces the group's LAN session as the signed-in host.
   ///
-  /// The address is validated with [validateManualLanAddress] and the optional
-  /// note is trimmed/limited to [lanNoteMaxLength]. RLS only allows group
-  /// members to upsert a row whose `host_id` is themselves.
+  /// The address is validated with [validateManualLanAddress], the optional
+  /// note is trimmed/limited to [lanNoteMaxLength], `mcVersion`/`loader` are
+  /// trimmed/capped with [normalizeLanMeta], and `requiredMods` are sanitized
+  /// with [sanitizeRequiredMods]. RLS only allows group members to upsert a row
+  /// whose `host_id` is themselves.
   Future<LanSession> startLanSession({
     required String groupId,
     required String address,
     String? note,
+    String? mcVersion,
+    String? loader,
+    List<String>? requiredMods,
   }) async {
     final uid = _requireUserId();
     final cleanAddress = address.trim();
@@ -763,6 +770,9 @@ class CloudService extends ChangeNotifier {
         'The note can be at most $lanNoteMaxLength characters.',
       );
     }
+    final cleanMcVersion = normalizeLanMeta(mcVersion);
+    final cleanLoader = normalizeLanMeta(loader);
+    final cleanRequiredMods = sanitizeRequiredMods(requiredMods ?? const []);
     final row = await client
         .from('lan_sessions')
         .upsert(<String, dynamic>{
@@ -772,6 +782,9 @@ class CloudService extends ChangeNotifier {
           'note': cleanNote,
           'is_active': true,
           'updated_at': DateTime.now().toUtc().toIso8601String(),
+          'mc_version': cleanMcVersion,
+          'loader': cleanLoader,
+          'required_mods': cleanRequiredMods,
         }, onConflict: 'group_id')
         .select(_lanSessionColumns)
         .single();
@@ -783,6 +796,48 @@ class CloudService extends ChangeNotifier {
   Future<void> stopLanSession(String groupId) async {
     _requireUserId();
     await client.from('lan_sessions').delete().eq('group_id', groupId);
+  }
+
+  /// Sends a lightweight Realtime broadcast request to the host of this
+  /// group's LAN session. No database table is involved: the event name is
+  /// `lan_mod_request` on the group-scoped broadcast channel
+  /// `modsync:lan_requests:<group_id>` with `requester_id`, `requester_name`
+  /// and `missing_mods` in the payload.
+  Future<void> sendLanModRequest({
+    required String groupId,
+    required List<String> missingMods,
+  }) async {
+    final uid = _requireUserId();
+    final cleanMods = sanitizeRequiredMods(missingMods);
+    if (cleanMods.isEmpty) {
+      throw const CloudException('There are no missing mods to request.');
+    }
+    final request = LanModRequest(
+      requesterId: uid,
+      requesterName: (_username ?? 'unknown').trim().isEmpty
+          ? 'unknown'
+          : _username!.trim(),
+      missingMods: cleanMods,
+    );
+    final channel = client.channel('modsync:lan_requests:$groupId');
+    try {
+      final response = await channel.sendBroadcastMessage(
+        event: 'lan_mod_request',
+        payload: request.toJson(),
+      );
+      if (response != ChannelResponse.ok) {
+        throw const CloudException(
+          'Could not send the missing-mod request. Check your connection and '
+          'try again.',
+        );
+      }
+    } finally {
+      try {
+        await client.removeChannel(channel);
+      } catch (_) {
+        // Channel may never have joined (REST fallback); nothing to clean up.
+      }
+    }
   }
 
   /// Resolves a user's `users_profile.username`, falling back to `unknown`
@@ -1412,6 +1467,43 @@ class CloudService extends ChangeNotifier {
             onSession(session.isActive ? session : null);
           } catch (_) {
             // A malformed payload must never crash the Realtime callback.
+          }
+        },
+      );
+      return _subscribeChannel(channel);
+    } catch (_) {
+      return RealtimeSubscription.noop();
+    }
+  }
+
+  /// Listens for broadcast `lan_mod_request` events on this group's channel.
+  ///
+  /// The broadcast channel topic is `modsync:lan_requests:<group_id>`; no
+  /// database table is needed because requests are transient notifications.
+  RealtimeSubscription subscribeToLanModRequests({
+    required String groupId,
+    required void Function(LanModRequest request) onRequest,
+  }) {
+    final c = _client;
+    final uid = _user?.id;
+    if (c == null || uid == null || groupId.isEmpty) {
+      return RealtimeSubscription.noop();
+    }
+    try {
+      final channel = c.channel('modsync:lan_requests:$groupId');
+      channel.onBroadcast(
+        event: 'lan_mod_request',
+        callback: (payload) {
+          try {
+            final request = LanModRequest.fromJson(
+              Map<String, dynamic>.from(payload),
+            );
+            if (request.requesterId.isEmpty || request.missingMods.isEmpty) {
+              return;
+            }
+            onRequest(request);
+          } catch (_) {
+            // A malformed broadcast payload must never crash the callback.
           }
         },
       );

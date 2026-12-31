@@ -13,6 +13,12 @@
     <!-- Phase 2 talks to Supabase over HTTPS. Flutter's debug/profile manifests
          already add INTERNET; the release build needs it declared here too. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Phase 6: keep the pure-Dart bore tunnel alive while Minecraft is open.
+         POST_NOTIFICATIONS is requested gracefully on Android 13+; if denied,
+         the tunnel still runs (the foreground service notification is hidden). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="ModSync"
         android:name="${applicationName}"
@@ -39,6 +45,11 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Phase 6: foreground service hosting the ongoing tunnel notification. -->
+        <service
+            android:name=".TunnelForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

@@ -8,21 +8,27 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:modsync/config.dart';
 import 'package:modsync/main.dart';
 import 'package:modsync/models/cloud_models.dart';
+import 'package:modsync/models/lan_mod_request.dart';
 import 'package:modsync/models/lan_session.dart';
 import 'package:modsync/models/mod_profile.dart';
+import 'package:modsync/models/send_mod_prefill.dart';
 import 'package:modsync/screens/group_detail_screen.dart';
 import 'package:modsync/screens/inbox_screen.dart';
+import 'package:modsync/services/bore_client.dart';
 import 'package:modsync/services/cloud_service.dart';
+import 'package:modsync/services/ignored_mods_store.dart';
 import 'package:modsync/services/lan_tunnel_service.dart';
 import 'package:modsync/services/profile_store.dart';
 import 'package:modsync/services/realtime_events.dart';
 import 'package:modsync/services/update_service.dart';
+import 'package:modsync/services/windows_updater_service.dart';
 import 'package:modsync/theme.dart';
 import 'package:modsync/utils/app_update.dart';
 import 'package:modsync/utils/auth_identity.dart';
 import 'package:modsync/utils/cloud_errors.dart';
 import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
+import 'package:modsync/utils/lan_address.dart';
 import 'package:modsync/widgets/send_mod_form.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
@@ -260,7 +266,16 @@ class FakeCloudService extends CloudService {
   int fetchLanSessionCalls = 0;
   String? fetchLanSessionError;
   int startLanSessionCalls = 0;
-  final List<({String groupId, String address, String? note})>
+  final List<
+    ({
+      String groupId,
+      String address,
+      String? note,
+      String? mcVersion,
+      String? loader,
+      List<String> requiredMods,
+    })
+  >
   startedLanSessions = [];
   String? startLanSessionError;
   final List<String> stoppedLanSessions = [];
@@ -292,15 +307,24 @@ class FakeCloudService extends CloudService {
     required String groupId,
     required String address,
     String? note,
+    String? mcVersion,
+    String? loader,
+    List<String>? requiredMods,
   }) async {
     startLanSessionCalls++;
     final cleanNote = (note == null || note.trim().isEmpty)
         ? null
         : note.trim();
+    final cleanMcVersion = normalizeLanMeta(mcVersion);
+    final cleanLoader = normalizeLanMeta(loader);
+    final cleanMods = sanitizeRequiredMods(requiredMods ?? const <String>[]);
     startedLanSessions.add((
       groupId: groupId,
       address: address.trim(),
       note: cleanNote,
+      mcVersion: cleanMcVersion,
+      loader: cleanLoader,
+      requiredMods: cleanMods,
     ));
     if (startLanSessionError != null) {
       throw CloudException(startLanSessionError!);
@@ -312,6 +336,9 @@ class FakeCloudService extends CloudService {
       note: cleanNote,
       isActive: true,
       updatedAt: DateTime.now().toUtc(),
+      mcVersion: cleanMcVersion,
+      loader: cleanLoader,
+      requiredMods: cleanMods,
     );
     lanSession = session;
     emitLanSession(session);
@@ -351,6 +378,48 @@ class FakeCloudService extends CloudService {
   void emitLanSession(LanSession? session) {
     for (final listener in List.of(lanSessionListeners)) {
       listener(session);
+    }
+  }
+
+  // --- Missing-mod Realtime requests ---
+  final List<({String groupId, List<String> missingMods})> lanModRequestsSent =
+      [];
+  String? sendLanModRequestError;
+  final List<void Function(LanModRequest)> lanModRequestListeners = [];
+  int lanModRequestSubscribeCalls = 0;
+  int lanModRequestUnsubscribeCalls = 0;
+
+  @override
+  Future<void> sendLanModRequest({
+    required String groupId,
+    required List<String> missingMods,
+  }) async {
+    lanModRequestsSent.add((
+      groupId: groupId,
+      missingMods: List<String>.of(missingMods),
+    ));
+    if (sendLanModRequestError != null) {
+      throw CloudException(sendLanModRequestError!);
+    }
+  }
+
+  @override
+  RealtimeSubscription subscribeToLanModRequests({
+    required String groupId,
+    required void Function(LanModRequest request) onRequest,
+  }) {
+    lanModRequestSubscribeCalls++;
+    lanModRequestListeners.add(onRequest);
+    return RealtimeSubscription(() async {
+      if (lanModRequestListeners.remove(onRequest)) {
+        lanModRequestUnsubscribeCalls++;
+      }
+    });
+  }
+
+  void emitLanModRequest(LanModRequest request) {
+    for (final listener in List.of(lanModRequestListeners)) {
+      listener(request);
     }
   }
 
@@ -569,6 +638,17 @@ Future<ProfileStore> _storeWith(List<ModProfile> profiles) async {
   return store;
 }
 
+Future<IgnoredModsStore> _ignoredStoreWith(List<String> names) async {
+  SharedPreferencesAsyncPlatform.instance =
+      InMemorySharedPreferencesAsync.empty();
+  final store = IgnoredModsStore(preferences: SharedPreferencesAsync());
+  await store.load();
+  for (final name in names) {
+    await store.add(name);
+  }
+  return store;
+}
+
 ModProfile _profile({
   required String id,
   String? name,
@@ -640,12 +720,36 @@ UpdateService _updateServiceFor(
   );
 }
 
+/// Minimal [Process] stand-in for tests that only need the detached launch
+/// call to succeed (the updater service never touches the returned process).
+class _NoopProcess implements Process {
+  @override
+  int get pid => 1;
+
+  @override
+  Stream<List<int>> get stdout => const Stream<List<int>>.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream<List<int>>.empty();
+
+  @override
+  IOSink get stdin => throw UnimplementedError();
+
+  @override
+  Future<int> get exitCode => Future<int>.value(0);
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => true;
+}
+
 Future<void> _pumpApp(
   WidgetTester tester, {
   required FakeCloudService cloud,
   required ProfileStore store,
   FolderPicker? pickFolder,
   UpdateService? updateService,
+  WindowsUpdaterService? windowsUpdater,
+  void Function(int code)? exitApp,
   int initialTab = 0,
   Size size = const Size(1200, 2600),
 }) async {
@@ -659,6 +763,8 @@ Future<void> _pumpApp(
       profiles: store,
       pickFolder: pickFolder,
       updateService: updateService,
+      windowsUpdater: windowsUpdater,
+      exitApp: exitApp,
       initialTab: initialTab,
     ),
   );
@@ -712,7 +818,11 @@ Future<void> _pumpGroupDetail(
   WidgetTester tester, {
   required FakeCloudService cloud,
   String groupId = 'g1',
+  ProfileStore? profiles,
+  IgnoredModsStore? ignoredMods,
   LanTunnelService? tunnelService,
+  Future<void> Function(String groupId, {SendModPrefill? prefill})? onSendMod,
+  bool settle = true,
 }) async {
   tester.view.physicalSize = const Size(1100, 2600);
   tester.view.devicePixelRatio = 1.0;
@@ -725,12 +835,50 @@ Future<void> _pumpGroupDetail(
         key: UniqueKey(),
         cloud: cloud,
         groupId: groupId,
-        onSendMod: (_) async {},
+        profiles: profiles,
+        ignoredMods: ignoredMods,
+        onSendMod: onSendMod ?? (_, {prefill}) async {},
         tunnelService: tunnelService,
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+/// Test double for the pure-Dart bore client used by LAN widget tests.
+class _FakeLanBoreClient extends BoreClient {
+  _FakeLanBoreClient({
+    required super.localPort,
+    this.addressToReturn = 'bore.pub:34812',
+  });
+
+  final String addressToReturn;
+  int startCalls = 0;
+  int stopCalls = 0;
+  void Function(String reason)? unexpectedCallback;
+
+  @override
+  Future<String> start({
+    void Function(String reason)? onUnexpectedDisconnect,
+  }) async {
+    startCalls++;
+    unexpectedCallback = onUnexpectedDisconnect;
+    return addressToReturn;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  void triggerDisconnect(String reason) {
+    unexpectedCallback?.call(reason);
+  }
 }
 
 /// Lets the current snackbar time out so the next one is not confused with it.
@@ -751,8 +899,10 @@ Future<void> _pumpSendForm(
   required FakeCloudService cloud,
   ProfileStore? profiles,
   String? initialGroupId,
+  SendModPrefill? prefill,
   Future<({String name, Uint8List bytes})?> Function()? pickFileOverride,
   Future<List<({String name, Uint8List bytes})>?> Function()? pickFilesOverride,
+  bool settle = true,
 }) async {
   tester.view.physicalSize = const Size(1000, 3600);
   tester.view.devicePixelRatio = 1.0;
@@ -768,6 +918,7 @@ Future<void> _pumpSendForm(
             cloud: cloud,
             profiles: profiles,
             initialGroupId: initialGroupId,
+            prefill: prefill,
             pickFileOverride: pickFileOverride,
             pickFilesOverride: pickFilesOverride,
           ),
@@ -775,7 +926,12 @@ Future<void> _pumpSendForm(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+  }
 }
 
 Iterable<Badge> _visibleBadges(WidgetTester tester) {
@@ -2254,10 +2410,10 @@ void main() {
 
   group('Phase 3 Update checker', () {
     testWidgets(
-      'Windows shows the update banner, dialog notes and launches the zip externally',
+      'Windows shows the update banner, notes and self-updates in place with progress',
       (tester) async {
         final cloud = FakeCloudService();
-        cloud.appConfig = <String, String>{
+        cloud.appConfig = const <String, String>{
           'latest_version': 'v1.2.0',
           'update_notes': 'Bug fixes and faster installs.',
           'update_url_windows': 'https://example.com/modsync-windows-x64.zip',
@@ -2269,12 +2425,58 @@ void main() {
           const AppRuntimeInfo(version: '1.0.0', isWindows: true),
           opened: opened,
         );
+
+        final tempRoot = Directory.systemTemp.createTempSync(
+          'modsync updater ui ',
+        );
+        addTearDown(() {
+          if (tempRoot.existsSync()) tempRoot.deleteSync(recursive: true);
+        });
+        final downloadGate = Completer<void>();
+        Uri? downloadedUri;
+        String? extractionCommand;
+        String? launchedExe;
+        List<String>? launchedArgs;
+        ProcessStartMode? launchedMode;
+        final updater = WindowsUpdaterService(
+          isWindows: true,
+          updateRootPath: tempRoot.path,
+          executablePath: 'C:\\Program Files\\ModSync\\modsync.exe',
+          currentPid: 4242,
+          downloader: (uri, destination, onProgress) async {
+            downloadedUri = uri;
+            await destination.writeAsBytes(<int>[1, 2, 3, 4]);
+            onProgress(0.45);
+            await downloadGate.future;
+            onProgress(1.0);
+          },
+          commandRunner: (executable, arguments) async {
+            extractionCommand = arguments.last;
+            final nested = Directory(
+              '${tempRoot.path}${Platform.pathSeparator}extracted'
+              '${Platform.pathSeparator}modsync-windows-x64',
+            )..createSync(recursive: true);
+            File(
+              '${nested.path}${Platform.pathSeparator}modsync.exe',
+            ).writeAsBytesSync(<int>[1, 2, 3]);
+            return ProcessResult(1, 0, '', '');
+          },
+          processStarter: (executable, arguments, mode) async {
+            launchedExe = executable;
+            launchedArgs = arguments;
+            launchedMode = mode;
+            return _NoopProcess();
+          },
+        );
+        final exitCodes = <int>[];
         final store = await _storeWith(const <ModProfile>[]);
         await _pumpApp(
           tester,
           cloud: cloud,
           store: store,
           updateService: update,
+          windowsUpdater: updater,
+          exitApp: exitCodes.add,
         );
 
         expect(cloud.fetchAppConfigCalls, 1);
@@ -2285,20 +2487,62 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('update-dialog')), findsOneWidget);
         expect(find.text('Bug fixes and faster installs.'), findsOneWidget);
+        expect(find.byKey(const ValueKey('update-now')), findsOneWidget);
+        expect(find.text('Update Now'), findsOneWidget);
+        expect(find.byKey(const ValueKey('update-download')), findsNothing);
 
-        await tester.tap(find.byKey(const ValueKey('update-download')));
-        await tester.pumpAndSettle();
-        expect(opened, hasLength(1));
+        await tester.tap(find.byKey(const ValueKey('update-now')));
+        for (var i = 0; i < 100; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('Downloading update... 45%').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(find.text('Downloading update... 45%'), findsOneWidget);
         expect(
-          opened.single.url.toString(),
+          tester
+              .widget<FilledButton>(find.byKey(const ValueKey('update-now')))
+              .onPressed,
+          isNull,
+        );
+        expect(exitCodes, isEmpty);
+
+        downloadGate.complete();
+        for (var i = 0; i < 200 && exitCodes.isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        await tester.pump();
+
+        expect(
+          downloadedUri.toString(),
           'https://example.com/modsync-windows-x64.zip',
         );
-        expect(opened.single.mode, LaunchMode.externalApplication);
-        expect(find.byKey(const ValueKey('update-dialog')), findsNothing);
-
-        await tester.tap(find.byKey(const ValueKey('update-dismiss')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('update-banner')), findsNothing);
+        expect(extractionCommand, contains("Expand-Archive -LiteralPath '"));
+        expect(extractionCommand, contains(' -Force'));
+        expect(launchedExe, 'powershell.exe');
+        expect(
+          launchedArgs,
+          containsAllInOrder(<String>[
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-WindowStyle',
+            'Hidden',
+            '-File',
+          ]),
+        );
+        expect(launchedArgs!.last, updater.scriptPath);
+        expect(launchedMode, ProcessStartMode.detached);
+        expect(exitCodes, [0]);
+        // No external browser was opened; the detached script took over.
+        expect(opened, isEmpty);
+        expect(find.text('Restarting...'), findsWidgets);
       },
     );
 
@@ -2414,33 +2658,100 @@ void main() {
       },
     );
 
-    testWidgets('A failed external launch shows a friendly download error', (
-      tester,
-    ) async {
-      final cloud = FakeCloudService();
-      cloud.appConfig = const <String, String>{
-        'latest_version': '2.0.0',
-        'update_url_windows': 'https://example.com/modsync.zip',
-      };
-      final opened = <({Uri url, LaunchMode mode})>[];
-      final update = _updateServiceFor(
-        const AppRuntimeInfo(version: '1.0.0', isWindows: true),
-        opened: opened,
-        openResult: false,
-      );
-      final store = await _storeWith(const <ModProfile>[]);
-      await _pumpApp(tester, cloud: cloud, store: store, updateService: update);
-      expect(find.text('Update Available: v2.0.0'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('update-details')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('update-download')));
-      await tester.pumpAndSettle();
-      expect(opened, hasLength(1));
-      expect(
-        find.textContaining('Could not open the download link'),
-        findsOneWidget,
-      );
-    });
+    testWidgets(
+      'Windows update failure shows an error and offers Open Download Page fallback',
+      (tester) async {
+        final cloud = FakeCloudService();
+        cloud.appConfig = const <String, String>{
+          'latest_version': '2.0.0',
+          'update_url_windows': 'https://example.com/modsync.zip',
+        };
+        final opened = <({Uri url, LaunchMode mode})>[];
+        var openResult = false;
+        final update = UpdateService(
+          loadRuntimeInfo: () async =>
+              const AppRuntimeInfo(version: '1.0.0', isWindows: true),
+          openUrl: (url, mode) async {
+            opened.add((url: url, mode: mode));
+            return openResult;
+          },
+        );
+        final tempRoot = Directory.systemTemp.createTempSync(
+          'modsync updater fail ',
+        );
+        addTearDown(() {
+          if (tempRoot.existsSync()) tempRoot.deleteSync(recursive: true);
+        });
+        var downloaderCalls = 0;
+        var processStarterCalls = 0;
+        final updater = WindowsUpdaterService(
+          isWindows: true,
+          updateRootPath: tempRoot.path,
+          executablePath: 'C:\\Program Files\\ModSync\\modsync.exe',
+          currentPid: 4242,
+          downloader: (uri, destination, onProgress) async {
+            downloaderCalls++;
+            throw const SocketException('network down');
+          },
+          processStarter: (executable, arguments, mode) async {
+            processStarterCalls++;
+            return _NoopProcess();
+          },
+        );
+        final exitCodes = <int>[];
+        final store = await _storeWith(const <ModProfile>[]);
+        await _pumpApp(
+          tester,
+          cloud: cloud,
+          store: store,
+          updateService: update,
+          windowsUpdater: updater,
+          exitApp: exitCodes.add,
+        );
+
+        expect(find.text('Update Available: v2.0.0'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('update-details')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('update-now')));
+        await _settleIo(tester);
+
+        expect(downloaderCalls, 1);
+        expect(processStarterCalls, 0);
+        expect(exitCodes, isEmpty);
+        expect(
+          find.textContaining('Could not download the update'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('update-now')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('update-open-download')),
+          findsOneWidget,
+        );
+        expect(find.text('Open Download Page'), findsOneWidget);
+        // Failed attempts clean up the temp folder.
+        expect(tempRoot.existsSync(), isFalse);
+
+        // Fallback external launch failing shows a friendly snackbar and keeps
+        // the dialog open.
+        await tester.tap(find.byKey(const ValueKey('update-open-download')));
+        await tester.pumpAndSettle();
+        expect(opened, hasLength(1));
+        expect(opened.single.url.toString(), 'https://example.com/modsync.zip');
+        expect(
+          find.textContaining('Could not open the download link'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('update-dialog')), findsOneWidget);
+        await _finishSnackBar(tester);
+
+        // Retry the fallback and let it succeed: dialog closes.
+        openResult = true;
+        await tester.tap(find.byKey(const ValueKey('update-open-download')));
+        await tester.pumpAndSettle();
+        expect(opened, hasLength(2));
+        expect(find.byKey(const ValueKey('update-dialog')), findsNothing);
+      },
+    );
   });
 
   group('Phase 4 upload conflict dialog', () {
@@ -3205,7 +3516,7 @@ void main() {
     );
   });
 
-  group('Phase 5 LAN session sharing', () {
+  group('Phase 5/6 LAN session sharing', () {
     GroupDetail makeDetail({String createdBy = 'u-alice'}) {
       return GroupDetail(
         group: GroupInfo(
@@ -3228,6 +3539,9 @@ void main() {
       String address = 'bore.pub:34812',
       String? note = '1.20.1 Fabric',
       bool isActive = true,
+      String? mcVersion,
+      String? loader,
+      List<String> requiredMods = const <String>[],
     }) {
       return LanSession(
         groupId: 'g1',
@@ -3236,6 +3550,9 @@ void main() {
         note: note,
         isActive: isActive,
         updatedAt: DateTime.utc(2026, 12, 30, 12),
+        mcVersion: mcVersion,
+        loader: loader,
+        requiredMods: requiredMods,
       );
     }
 
@@ -3243,6 +3560,26 @@ void main() {
       return tester
           .widget<SelectableText>(find.byKey(const ValueKey('lan-address')))
           .data!;
+    }
+
+    LanTunnelService tunnelWith(
+      _FakeLanBoreClient client, {
+      bool foregroundGranted = true,
+      void Function()? onForegroundStart,
+      void Function()? onForegroundStop,
+    }) {
+      return LanTunnelService(
+        boreClientFactory:
+            ({required int localPort, String? host, int? controlPort}) =>
+                client,
+        foregroundServiceStart: (address) async {
+          onForegroundStart?.call();
+          return foregroundGranted;
+        },
+        foregroundServiceStop: () async {
+          onForegroundStop?.call();
+        },
+      );
     }
 
     testWidgets(
@@ -3271,14 +3608,24 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Host LAN Session'), findsOneWidget);
+        // Both Android and Windows now offer LAN Port + Start Tunnel.
+        expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsOneWidget);
+        expect(find.text('Start Tunnel'), findsOneWidget);
+        expect(find.text('Start bore Tunnel'), findsNothing);
+        expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-battery-note')), findsOneWidget);
+        // Manual fallback is collapsible.
+        expect(
+          find.byKey(const ValueKey('lan-manual-address-field')),
+          findsNothing,
+        );
+        await tester.tap(find.text('Or share address manually'));
+        await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('lan-manual-address-field')),
           findsOneWidget,
         );
-        expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
-        // Android / non-Windows never offers the bore port fields.
-        expect(find.byKey(const ValueKey('lan-port-field')), findsNothing);
-        expect(find.text('Start bore Tunnel'), findsNothing);
 
         // Invalid manual address stays inline and never reaches the cloud.
         await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
@@ -3300,13 +3647,13 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('lan-share-manual')));
         await tester.pumpAndSettle();
 
-        expect(cloud.startedLanSessions, [
-          (
-            groupId: 'g1',
-            address: 'play.example.net:25565',
-            note: '1.20.1 Fabric',
-          ),
-        ]);
+        final started = cloud.startedLanSessions.single;
+        expect(started.groupId, 'g1');
+        expect(started.address, 'play.example.net:25565');
+        expect(started.note, '1.20.1 Fabric');
+        expect(started.mcVersion, isNull);
+        expect(started.loader, isNull);
+        expect(started.requiredMods, isEmpty);
         expect(find.byKey(const ValueKey('lan-session-dialog')), findsNothing);
         expect(addressText(tester), 'play.example.net:25565');
         expect(find.text('Hosted by @alice'), findsOneWidget);
@@ -3455,81 +3802,689 @@ void main() {
     });
 
     testWidgets(
-      'Windows Host LAN dialog validates port and fails cleanly when bore.exe is missing',
+      'Host LAN dialog shows LAN Port + Start Tunnel on Android and Windows',
       (tester) async {
+        // Android (default test platform): dialog fields + battery note.
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        await _pumpGroupDetail(tester, cloud: cloud);
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-start-tunnel')), findsOneWidget);
+        expect(find.text('Start Tunnel'), findsOneWidget);
+        expect(find.text('Or share address manually'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-battery-note')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-dialog-cancel')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('lan-session-dialog')), findsNothing);
+
+        // Windows: same port + Start Tunnel, no Android battery note; starting
+        // a tunnel through the injected pure-Dart client works.
         debugDefaultTargetPlatformOverride = TargetPlatform.windows;
         try {
-          final cloud = FakeCloudService();
-          final detail = makeDetail();
-          cloud.groups.add(detail.group);
-          cloud.groupDetail = detail;
-          final emptyDir = Directory.systemTemp.createTempSync(
-            'modsync_bore_missing_ui_',
+          final winCloud = FakeCloudService();
+          final winDetail = makeDetail();
+          winCloud.groups.add(winDetail.group);
+          winCloud.groupDetail = winDetail;
+          final client = _FakeLanBoreClient(
+            localPort: 25565,
+            addressToReturn: 'bore.pub:51234',
           );
-          addTearDown(() {
-            if (emptyDir.existsSync()) emptyDir.deleteSync(recursive: true);
-          });
-          final tunnel = LanTunnelService(
-            isWindows: true,
-            resolvedExecutable:
-                '${emptyDir.path}${Platform.pathSeparator}modsync.exe',
-            environment: const <String, String>{'PATH': ''},
+          await _pumpGroupDetail(
+            tester,
+            cloud: winCloud,
+            tunnelService: tunnelWith(client),
           );
-
-          await _pumpGroupDetail(tester, cloud: cloud, tunnelService: tunnel);
           await tester.tap(find.byKey(const ValueKey('lan-host-button')));
           await tester.pumpAndSettle();
-
+          expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
           expect(
-            find.byKey(const ValueKey('lan-session-dialog')),
+            find.byKey(const ValueKey('lan-start-tunnel')),
             findsOneWidget,
           );
-          expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
-          expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
-          expect(find.text('Start bore Tunnel'), findsOneWidget);
-          expect(find.text('Or share address manually'), findsOneWidget);
+          expect(find.text('Start Tunnel'), findsOneWidget);
+          expect(find.byKey(const ValueKey('lan-battery-note')), findsNothing);
 
-          // Empty and out-of-range ports show inline errors.
-          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
+          await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
           await tester.pumpAndSettle();
           expect(find.text('Enter the Minecraft LAN port.'), findsOneWidget);
+          expect(winCloud.startLanSessionCalls, 0);
+
           await tester.enterText(
             find.byKey(const ValueKey('lan-port-field')),
-            '70000',
+            '25565',
           );
-          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
+          await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
           await tester.pumpAndSettle();
-          expect(
-            find.text('The port must be between 1 and 65535.'),
-            findsOneWidget,
-          );
-          expect(cloud.startLanSessionCalls, 0);
-
-          // Valid port, but bore.exe is absent: friendly message, no session.
-          await tester.enterText(
-            find.byKey(const ValueKey('lan-port-field')),
-            '54321',
-          );
-          await tester.tap(find.byKey(const ValueKey('lan-start-bore')));
-          await _settleIo(tester);
-
-          expect(cloud.startLanSessionCalls, 0);
-          expect(
-            find.textContaining(
-              'Could not start LAN session: bore.exe was not found',
-            ),
-            findsOneWidget,
-          );
-          expect(find.textContaining('next to modsync.exe'), findsOneWidget);
-          expect(
-            find.byKey(const ValueKey('lan-session-dialog')),
-            findsNothing,
-          );
-          expect(find.byKey(const ValueKey('lan-starting')), findsNothing);
-          expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+          expect(client.startCalls, 1);
+          final started = winCloud.startedLanSessions.single;
+          expect(started.groupId, 'g1');
+          expect(started.address, 'bore.pub:51234');
+          expect(started.requiredMods, isEmpty);
+          expect(addressText(tester), 'bore.pub:51234');
+          expect(find.text('Hosted by @alice'), findsOneWidget);
         } finally {
           debugDefaultTargetPlatformOverride = null;
         }
+      },
+    );
+
+    testWidgets(
+      'Host LAN dialog loads profile mods into Required Mods and starts with toggled selection',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_profile_prefill');
+        File(
+          '${dir.path}${Platform.pathSeparator}alpha.jar',
+        ).writeAsBytesSync(<int>[1]);
+        File(
+          '${dir.path}${Platform.pathSeparator}beta.jar',
+        ).writeAsBytesSync(<int>[2]);
+        File(
+          '${dir.path}${Platform.pathSeparator}gamma.jar.disabled',
+        ).writeAsBytesSync(<int>[3]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        final client = _FakeLanBoreClient(
+          localPort: 25565,
+          addressToReturn: 'bore.pub:40001',
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          tunnelService: tunnelWith(client),
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('lan-profile-picker')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Main Forge').last);
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(
+          tester
+              .widget<TextField>(
+                find.byKey(const ValueKey('lan-mc-version-field')),
+              )
+              .controller
+              ?.text,
+          '1.20.1',
+        );
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const ValueKey('lan-loader-field')))
+              .controller
+              ?.text,
+          'Forge',
+        );
+        expect(
+          find.byKey(const ValueKey('lan-mod-chip-alpha.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-mod-chip-beta.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-mod-chip-gamma.jar.disabled')),
+          findsNothing,
+        );
+        expect(find.text('2 of 2 selected'), findsOneWidget);
+
+        // Exclude one mod, then exercise Select All / Clear and re-select one.
+        await tester.tap(find.byKey(const ValueKey('lan-mod-chip-beta.jar')));
+        await tester.pumpAndSettle();
+        expect(find.text('1 of 2 selected'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-mods-select-all')));
+        await tester.pumpAndSettle();
+        expect(find.text('2 of 2 selected'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-mods-clear')));
+        await tester.pumpAndSettle();
+        expect(find.text('0 of 2 selected'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-mod-chip-alpha.jar')));
+        await tester.pumpAndSettle();
+        expect(find.text('1 of 2 selected'), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-port-field')),
+          '25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
+        await tester.pump();
+        // The active card starts comparing Required Mods against the real
+        // temp profile folder, so let real dart:io finish.
+        await _settleIo(tester);
+
+        expect(client.startCalls, 1);
+        final started = cloud.startedLanSessions.single;
+        expect(started.groupId, 'g1');
+        expect(started.address, 'bore.pub:40001');
+        expect(started.mcVersion, '1.20.1');
+        expect(started.loader, 'Forge');
+        expect(started.requiredMods, <String>['alpha.jar']);
+        expect(addressText(tester), 'bore.pub:40001');
+        expect(find.text('Required Mods (1)'), findsOneWidget);
+        expect(find.text('Forge'), findsOneWidget);
+        expect(find.text('Minecraft 1.20.1'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'active Required Mods card shows Ready vs Missing/Disabled and Copy Missing',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_required_compare');
+        File(
+          '${dir.path}${Platform.pathSeparator}alpha.jar',
+        ).writeAsBytesSync(<int>[1]);
+        File(
+          '${dir.path}${Platform.pathSeparator}beta.jar.disabled',
+        ).writeAsBytesSync(<int>[2]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        cloud.lanSession = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar', 'beta.jar', 'gamma.jar'],
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        expect(find.text('Required Mods (3)'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-mods-status')), findsOneWidget);
+        expect(find.text('Missing 1 / Disabled 1'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-mods-ready')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('lan-mod-badge-matched-alpha.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-mod-badge-disabled-beta.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-mod-badge-missing-gamma.jar')),
+          findsOneWidget,
+        );
+        final dropdown = tester.widget<DropdownButton<String>>(
+          find.byKey(const ValueKey('lan-compare-profile')),
+        );
+        expect(dropdown.value, 'p1');
+
+        String? copied;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.setData') {
+            copied =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('lan-copy-missing')));
+        await tester.pumpAndSettle();
+        expect(copied, 'gamma.jar\nbeta.jar');
+        expect(
+          find.text('Copied 2 missing/disabled mod names.'),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        // A Realtime update requiring only the installed mod flips to Ready.
+        final updated = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar'],
+        );
+        cloud.lanSession = updated;
+        cloud.emitLanSession(updated);
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(find.text('Required Mods (1)'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-mods-ready')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-mods-status')), findsNothing);
+        expect(find.text('Ready'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'unexpected tunnel disconnect clears session, stops FGS and removes DB row',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final client = _FakeLanBoreClient(localPort: 25565);
+        var fgsStops = 0;
+        final tunnel = tunnelWith(
+          client,
+          foregroundGranted: false,
+          onForegroundStop: () => fgsStops++,
+        );
+
+        await _pumpGroupDetail(tester, cloud: cloud, tunnelService: tunnel);
+        await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-port-field')),
+          '25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-start-tunnel')));
+        await tester.pumpAndSettle();
+
+        expect(addressText(tester), 'bore.pub:34812');
+        expect(client.startCalls, 1);
+        // FGS hook returned false -> battery hint + snackbar note.
+        expect(find.byKey(const ValueKey('lan-battery-hint')), findsOneWidget);
+        expect(
+          find.textContaining(
+            'LAN session is live at bore.pub:34812. Tip: exclude ModSync',
+          ),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        client.triggerDisconnect('control closed');
+        await tester.pump();
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('lan-address')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-host-button')), findsOneWidget);
+        expect(find.byKey(const ValueKey('lan-battery-hint')), findsNothing);
+        expect(
+          find.textContaining('LAN tunnel disconnected: control closed'),
+          findsOneWidget,
+        );
+        expect(cloud.stoppedLanSessions, ['g1']);
+        expect(fgsStops, greaterThanOrEqualTo(1));
+        expect(client.stopCalls, greaterThanOrEqualTo(1));
+      },
+    );
+
+    testWidgets(
+      'Enable Disabled renames .jar.disabled files and refreshes comparison',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_enable_disabled');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+        final disabledBeta = File('${dir.path}${sep}beta.jar.disabled')
+          ..writeAsBytesSync(<int>[2]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        cloud.lanSession = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar', 'beta.jar'],
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        expect(find.text('Missing 0 / Disabled 1'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-enable-disabled')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-enable-disabled')));
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(disabledBeta.existsSync(), isFalse);
+        expect(File('${dir.path}${sep}beta.jar').existsSync(), isTrue);
+        expect(find.byKey(const ValueKey('lan-enable-disabled')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-mods-ready')), findsOneWidget);
+        expect(find.text('Enabled 1 disabled mod.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Disable Selected temporarily disables checkbox-selected extras',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_disable_selected');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+        File('${dir.path}${sep}extra1.jar').writeAsBytesSync(<int>[2]);
+        File('${dir.path}${sep}extra2.jar').writeAsBytesSync(<int>[3]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        cloud.lanSession = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar'],
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        expect(find.text('Extras (2)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('lan-extra-checkbox-extra1.jar')),
+        );
+        await tester.pump();
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(const ValueKey('lan-disable-selected')),
+              )
+              .onPressed,
+          isNotNull,
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-disable-selected')));
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(
+          File('${dir.path}${sep}extra1.jar.disabled').existsSync(),
+          isTrue,
+        );
+        expect(File('${dir.path}${sep}extra1.jar').existsSync(), isFalse);
+        expect(File('${dir.path}${sep}extra2.jar').existsSync(), isTrue);
+        expect(find.text('Extras (1)'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-extra-checkbox-extra2.jar')),
+          findsOneWidget,
+        );
+        expect(find.text('Temporarily disabled 1 extra mod.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Ignore always saves locally, hides extras and manages unignore',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_ignore_extra');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+        File('${dir.path}${sep}extra1.jar').writeAsBytesSync(<int>[2]);
+        File('${dir.path}${sep}extra2.jar').writeAsBytesSync(<int>[3]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        final ignored = await _ignoredStoreWith(const <String>[]);
+        cloud.lanSession = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar'],
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          ignoredMods: ignored,
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        expect(find.text('Extras (2)'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-ignore-extra-extra1.jar')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('lan-ignore-extra-extra1.jar')),
+        );
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(ignored.isIgnored('extra1.jar'), isTrue);
+        expect(find.text('Extras (1)'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('lan-extra-checkbox-extra1.jar')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-extra-checkbox-extra2.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('1 extra mod is hidden as Client-side ignored'),
+          findsOneWidget,
+        );
+        expect(find.text('Client-side ignored (1)'), findsOneWidget);
+        await _finishSnackBar(tester);
+
+        await tester.tap(find.byKey(const ValueKey('lan-manage-ignored')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('lan-ignored-dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('extra1.jar'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-unignore-extra1.jar')));
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(ignored.isIgnored('extra1.jar'), isFalse);
+        expect(find.byKey(const ValueKey('lan-ignored-empty')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('lan-ignored-close')));
+        await tester.pumpAndSettle();
+        expect(find.text('Extras (2)'), findsOneWidget);
+        expect(find.text('Client-side ignored (0)'), findsOneWidget);
+      },
+    );
+
+    testWidgets('Request Missing sends a Realtime request for missing mods', (
+      tester,
+    ) async {
+      final cloud = FakeCloudService();
+      final detail = makeDetail(createdBy: 'u-bob');
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+      final dir = _tempDir('lan_request_missing');
+      final sep = Platform.pathSeparator;
+      File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+      File('${dir.path}${sep}disabled.jar.disabled').writeAsBytesSync(<int>[2]);
+      final store = await _storeWith(<ModProfile>[
+        _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+      ]);
+      cloud.lanSession = session(
+        note: null,
+        mcVersion: '1.20.1',
+        loader: 'Forge',
+        requiredMods: const <String>[
+          'alpha.jar',
+          'disabled.jar',
+          'missing.jar',
+        ],
+      );
+
+      await _pumpGroupDetail(
+        tester,
+        cloud: cloud,
+        profiles: store,
+        settle: false,
+      );
+      await _settleIo(tester);
+
+      expect(find.text('Missing 1 / Disabled 1'), findsOneWidget);
+      expect(find.byKey(const ValueKey('lan-request-missing')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('lan-request-missing')));
+      await tester.pumpAndSettle();
+
+      expect(cloud.lanModRequestsSent, hasLength(1));
+      expect(cloud.lanModRequestsSent.single.groupId, 'g1');
+      expect(cloud.lanModRequestsSent.single.missingMods, <String>[
+        'missing.jar',
+      ]);
+      expect(
+        find.text('Requested 1 missing mod from the host.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'host sees @friend missing-mod banner and Send Missing Mods prefill',
+      (tester) async {
+        final cloud = FakeCloudService(userId: 'u-bob', username: 'bob');
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_host_request');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+        File('${dir.path}${sep}beta.jar').writeAsBytesSync(<int>[2]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Host Forge', folder: dir.path),
+        ]);
+        cloud.lanSession = session(
+          hostId: 'u-bob',
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar', 'beta.jar'],
+        );
+        String? sentGroup;
+        SendModPrefill? sentPrefill;
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          settle: false,
+          onSendMod: (groupId, {prefill}) async {
+            sentGroup = groupId;
+            sentPrefill = prefill;
+          },
+        );
+        await _settleIo(tester);
+
+        cloud.emitLanModRequest(
+          const LanModRequest(
+            requesterId: 'u-carol',
+            requesterName: 'carol',
+            missingMods: <String>['alpha.jar', 'beta.jar'],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('lan-mod-request-u-carol')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('@carol needs 2 mods to join LAN: alpha.jar, beta.jar'),
+          findsOneWidget,
+        );
+        expect(find.text('Send Missing Mods'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('lan-send-missing-u-carol')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(sentGroup, 'g1');
+        expect(sentPrefill, isNotNull);
+        expect(sentPrefill!.recipientUsername, 'carol');
+        expect(sentPrefill!.profileId, 'p1');
+        expect(sentPrefill!.onlyFileNames, <String>['alpha.jar', 'beta.jar']);
+        expect(sentPrefill!.loader, 'Forge');
+        expect(sentPrefill!.mcVersion, '1.20.1');
+        expect(
+          find.byKey(const ValueKey('lan-mod-request-u-carol')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'Send Missing Mods prefill targets requester and loads matching jars',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail();
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('send_missing_prefill');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1, 2]);
+        File('${dir.path}${sep}beta.jar').writeAsBytesSync(<int>[3, 4]);
+        File('${dir.path}${sep}extra.jar').writeAsBytesSync(<int>[5, 6]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Host Forge', folder: dir.path),
+        ]);
+        await _pumpSendForm(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          initialGroupId: 'g1',
+          prefill: const SendModPrefill(
+            recipientUsername: 'carol',
+            profileId: 'p1',
+            onlyFileNames: <String>['alpha.jar', 'beta.jar'],
+            loader: 'Forge',
+            mcVersion: '1.20.1',
+          ),
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const ValueKey('send-username')),
+              )
+              .controller
+              ?.text,
+          'carol',
+        );
+        expect(find.text('2 files selected'), findsOneWidget);
+        expect(find.text('alpha.jar'), findsOneWidget);
+        expect(find.text('beta.jar'), findsOneWidget);
+        expect(find.text('extra.jar'), findsNothing);
       },
     );
   });

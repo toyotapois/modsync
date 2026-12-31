@@ -1,3 +1,5 @@
+import '../utils/lan_address.dart';
+
 /// A live LAN session shared with a group: one row per group in
 /// `public.lan_sessions`, keyed by `group_id`.
 class LanSession {
@@ -8,6 +10,9 @@ class LanSession {
     this.note,
     required this.isActive,
     this.updatedAt,
+    this.mcVersion,
+    this.loader,
+    this.requiredMods = const <String>[],
   });
 
   /// `public.groups.id` (also the primary key of `lan_sessions`).
@@ -28,6 +33,15 @@ class LanSession {
   /// Last time the host started/updated the session (UTC).
   final DateTime? updatedAt;
 
+  /// Optional Minecraft version required to join, e.g. `1.20.1`.
+  final String? mcVersion;
+
+  /// Optional mod loader, e.g. `Fabric` / `Forge` / `NeoForge` / `Quilt`.
+  final String? loader;
+
+  /// Optional sanitized list of `.jar` file names required on joiners' clients.
+  final List<String> requiredMods;
+
   factory LanSession.fromJson(Map<String, dynamic> json) {
     final rawNote = json['note'];
     final note = rawNote is String && rawNote.trim().isNotEmpty
@@ -37,6 +51,12 @@ class LanSession {
     final updatedAt = rawUpdated is String && rawUpdated.isNotEmpty
         ? DateTime.tryParse(rawUpdated)
         : null;
+    final rawRequired = json['required_mods'];
+    final requiredMods = rawRequired is List
+        ? sanitizeRequiredMods(
+            rawRequired.where((item) => item != null).map((item) => '$item'),
+          )
+        : const <String>[];
     return LanSession(
       groupId: json['group_id'] as String,
       hostId: json['host_id'] as String,
@@ -44,6 +64,9 @@ class LanSession {
       note: note,
       isActive: (json['is_active'] as bool?) ?? true,
       updatedAt: updatedAt,
+      mcVersion: normalizeLanMeta(json['mc_version']?.toString()),
+      loader: normalizeLanMeta(json['loader']?.toString()),
+      requiredMods: requiredMods,
     );
   }
 
@@ -55,6 +78,9 @@ class LanSession {
     'note': note,
     'is_active': isActive,
     'updated_at': updatedAt?.toUtc().toIso8601String(),
+    'mc_version': mcVersion,
+    'loader': loader,
+    'required_mods': sanitizeRequiredMods(requiredMods),
   };
 
   LanSession copyWith({
@@ -65,6 +91,11 @@ class LanSession {
     bool clearNote = false,
     bool? isActive,
     DateTime? updatedAt,
+    String? mcVersion,
+    bool clearMcVersion = false,
+    String? loader,
+    bool clearLoader = false,
+    List<String>? requiredMods,
   }) {
     return LanSession(
       groupId: groupId ?? this.groupId,
@@ -73,11 +104,15 @@ class LanSession {
       note: clearNote ? null : (note ?? this.note),
       isActive: isActive ?? this.isActive,
       updatedAt: updatedAt ?? this.updatedAt,
+      mcVersion: clearMcVersion ? null : (mcVersion ?? this.mcVersion),
+      loader: clearLoader ? null : (loader ?? this.loader),
+      requiredMods: requiredMods ?? this.requiredMods,
     );
   }
 
   @override
   String toString() =>
       'LanSession(group: $groupId, host: $hostId, address: $address, '
-      'note: $note, active: $isActive)';
+      'note: $note, active: $isActive, mcVersion: $mcVersion, loader: $loader, '
+      'requiredMods: ${requiredMods.length})';
 }

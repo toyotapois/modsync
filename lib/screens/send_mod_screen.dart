@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../models/send_mod_prefill.dart';
 import '../services/cloud_service.dart';
 import '../services/profile_store.dart';
 import '../widgets/send_mod_form.dart';
@@ -12,12 +13,16 @@ class SendModScreen extends StatelessWidget {
     required this.cloud,
     this.profiles,
     this.initialGroupId,
+    this.prefill,
   });
 
   final CloudService cloud;
 
   /// Local profiles offered as a batch source.
   final ProfileStore? profiles;
+
+  /// Optional prefill from the host's "Send Missing Mods" action.
+  final SendModPrefill? prefill;
 
   /// Group pre-selected as the recipient (when opened from a group's
   /// "Send Mod" button).
@@ -60,6 +65,7 @@ class SendModScreen extends StatelessWidget {
                   cloud: cloud,
                   profiles: profiles,
                   initialGroupId: initialGroupId,
+                  prefill: prefill,
                   enableDrop: true,
                 ),
               ),

@@ -6,9 +6,16 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/cloud_models.dart';
+import '../models/lan_mod_request.dart';
 import '../models/lan_session.dart';
+import '../models/mod_profile.dart';
+import '../models/send_mod_prefill.dart';
+import '../services/android_tunnel_foreground_service.dart';
 import '../services/cloud_service.dart';
+import '../services/folder_service.dart';
+import '../services/ignored_mods_store.dart';
 import '../services/lan_tunnel_service.dart';
+import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
 import '../utils/auth_identity.dart';
 import '../utils/cloud_errors.dart';
@@ -19,7 +26,9 @@ import '../widgets/text_prompt_dialog.dart';
 
 /// Called when the user taps "Send Mod" inside a group. The home shell decides
 /// how to present the form: a dialog on Android, the Send Mod tab on Windows.
-typedef GroupSendModCallback = Future<void> Function(String groupId);
+/// [prefill] is used by the host's "Send Missing Mods" action.
+typedef GroupSendModCallback =
+    Future<void> Function(String groupId, {SendModPrefill? prefill});
 
 /// Group detail: LAN session sharing, invite code, members, an "Add Member"
 /// button, and every mod sent to the group with each recipient's status.
@@ -29,12 +38,20 @@ class GroupDetailScreen extends StatefulWidget {
     required this.cloud,
     required this.groupId,
     required this.onSendMod,
+    this.profiles,
+    this.ignoredMods,
     this.tunnelService,
   });
 
   final CloudService cloud;
   final String groupId;
   final GroupSendModCallback onSendMod;
+
+  /// Local profiles, used for Required Mods prefill and comparison.
+  final ProfileStore? profiles;
+
+  /// Local Client-side ignored mod names shared with the app shell.
+  final IgnoredModsStore? ignoredMods;
 
   /// Test hook: replaces the built-in `bore` tunnel service.
   final LanTunnelService? tunnelService;
@@ -62,23 +79,49 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   bool _lanStopping = false;
   String? _lanStartingLabel;
   String? _lanLoadError;
-  bool _hostingWithBore = false;
+  bool _hostingWithTunnel = false;
   int _lanUsernameSeq = 0;
   late final LanTunnelService _tunnel;
   RealtimeSubscription? _lanRealtimeSub;
   AppLifecycleListener? _lifecycleListener;
+  late final Future<void> Function() _exitHook;
+
+  // Required Mods comparison against a local profile.
+  String? _compareProfileId;
+  RequiredModsComparison? _compareResult;
+  bool _compareLoading = false;
+  String? _compareError;
+  int _compareSeq = 0;
+  String? _compareSignature;
+  final Set<String> _selectedExtras = <String>{};
+  bool _modActionBusy = false;
+  bool _requestingMissing = false;
+
+  // Missing-mod Realtime requests received while hosting this LAN session.
+  final List<LanModRequest> _lanModRequests = <LanModRequest>[];
+  RealtimeSubscription? _lanRequestSub;
+
+  late final IgnoredModsStore _ignoredMods;
+  late final bool _ownsIgnoredMods;
 
   RealtimeSubscription? _realtimeSub;
   Timer? _realtimeDebounce;
   bool _disposed = false;
 
-  bool get _isWindowsPlatform =>
-      defaultTargetPlatform == TargetPlatform.windows;
+  bool get _isAndroidPlatform =>
+      defaultTargetPlatform == TargetPlatform.android;
 
   @override
   void initState() {
     super.initState();
     _tunnel = widget.tunnelService ?? LanTunnelService();
+    _tunnel.onUnexpectedDisconnect = _onTunnelUnexpectedDisconnect;
+    _ignoredMods = widget.ignoredMods ?? IgnoredModsStore();
+    _ownsIgnoredMods = widget.ignoredMods == null;
+    _ignoredMods.addListener(_onIgnoredModsChanged);
+    unawaited(_ignoredMods.load());
+    _exitHook = _cleanupForExit;
+    LanTunnelService.registerBeforeExitHook(_exitHook);
     WidgetsBinding.instance.addObserver(this);
     _lifecycleListener = AppLifecycleListener(
       onDetach: () => unawaited(_cleanupForExit()),
@@ -98,9 +141,13 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   @override
   void dispose() {
     _disposed = true;
+    _tunnel.onUnexpectedDisconnect = null;
+    LanTunnelService.unregisterBeforeExitHook(_exitHook);
     _lifecycleListener?.dispose();
     _lifecycleListener = null;
     WidgetsBinding.instance.removeObserver(this);
+    _ignoredMods.removeListener(_onIgnoredModsChanged);
+    if (_ownsIgnoredMods) _ignoredMods.dispose();
     _detachRealtime();
     unawaited(_cleanupForExit());
     super.dispose();
@@ -128,6 +175,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
       groupId: widget.groupId,
       onSession: _onLanSessionEvent,
     );
+    _lanRequestSub ??= widget.cloud.subscribeToLanModRequests(
+      groupId: widget.groupId,
+      onRequest: _onLanModRequest,
+    );
   }
 
   void _detachRealtime() {
@@ -139,6 +190,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     final lanSub = _lanRealtimeSub;
     _lanRealtimeSub = null;
     if (lanSub != null) unawaited(lanSub.cancel());
+    final requestSub = _lanRequestSub;
+    _lanRequestSub = null;
+    if (requestSub != null) unawaited(requestSub.cancel());
   }
 
   /// Live status updates for this group's transfers and recipient rows.
@@ -178,6 +232,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     if (_disposed || !mounted) return;
     final active = (session != null && session.isActive) ? session : null;
     final previousHostId = _lanSession?.hostId;
+    if (active == null) _resetCompareState();
+    if (active == null || active.hostId != previousHostId) {
+      _lanModRequests.clear();
+    }
     setState(() {
       _lanSession = active;
       _lanLoading = false;
@@ -192,11 +250,12 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     });
     if (active == null) {
       // The session vanished elsewhere (stopped by host/owner, group deleted):
-      // never keep a local bore.exe running for a session nobody can see.
-      if (_hostingWithBore) await _cleanupForExit();
+      // never keep a local tunnel running for a session nobody can see.
+      if (_hostingWithTunnel) await _cleanupForExit();
       return;
     }
     await _resolveHostUsername(active);
+    await _refreshCompareMods();
   }
 
   Future<void> _resolveHostUsername(LanSession session) async {
@@ -212,18 +271,583 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     setState(() => _lanHostUsername = name);
   }
 
-  /// Kills any local bore.exe and, when this screen started a bore session,
-  /// removes the DB row. Best effort and safe to call more than once.
+  // --- Required mods comparison --------------------------------------------
+
+  void _resetCompareState() {
+    _compareSeq++;
+    _compareProfileId = null;
+    _compareResult = null;
+    _compareLoading = false;
+    _compareError = null;
+    _compareSignature = null;
+    _selectedExtras.clear();
+  }
+
+  void _onIgnoredModsChanged() {
+    if (_disposed || !mounted) return;
+    final session = _lanSession;
+    if (session == null || session.requiredMods.isEmpty) return;
+    unawaited(_refreshCompareMods(keepSelectedProfile: true));
+  }
+
+  /// Stores [result] and drops checkbox selections for extras that are no
+  /// longer present (for example after disabling or ignoring them).
+  void _setCompareResult(RequiredModsComparison result) {
+    final extraKeys = result.extras.map((name) => name.toLowerCase()).toSet();
+    _selectedExtras.removeWhere((key) => !extraKeys.contains(key));
+    _compareResult = result;
+  }
+
+  ModProfile? _currentCompareProfile() {
+    final id = _compareProfileId;
+    if (id == null) return null;
+    return widget.profiles?.profileById(id);
+  }
+
+  String _sessionCompareSignature(LanSession session) {
+    return <String>[
+      session.hostId,
+      session.address,
+      session.mcVersion ?? '',
+      session.loader ?? '',
+      session.requiredMods.join('\u0001'),
+    ].join('\u0002');
+  }
+
+  String _defaultCompareProfileId(
+    LanSession session,
+    List<ModProfile> profiles,
+  ) {
+    final mc = session.mcVersion?.trim().toLowerCase() ?? '';
+    final loader = session.loader?.trim().toLowerCase() ?? '';
+    if (mc.isNotEmpty && loader.isNotEmpty) {
+      for (final profile in profiles) {
+        if (profile.matches(loader, mc)) return profile.id;
+      }
+    } else if (mc.isNotEmpty) {
+      for (final profile in profiles) {
+        if (profile.mcVersion.trim().toLowerCase() == mc) return profile.id;
+      }
+    } else if (loader.isNotEmpty) {
+      for (final profile in profiles) {
+        if (profile.loader.trim().toLowerCase() == loader) return profile.id;
+      }
+    }
+    return profiles.first.id;
+  }
+
+  Future<void> _refreshCompareMods({bool keepSelectedProfile = false}) async {
+    final session = _lanSession;
+    if (_disposed || !mounted) return;
+    if (session == null || session.requiredMods.isEmpty) {
+      if (_compareResult != null ||
+          _compareLoading ||
+          _compareProfileId != null ||
+          _compareError != null) {
+        setState(_resetCompareState);
+      }
+      return;
+    }
+    final signature = _sessionCompareSignature(session);
+    final sessionChanged = _compareSignature != signature;
+    if (sessionChanged) keepSelectedProfile = false;
+    final seq = ++_compareSeq;
+    setState(() {
+      _compareLoading = true;
+      _compareError = null;
+      if (sessionChanged) {
+        _compareResult = null;
+        _compareProfileId = null;
+      }
+    });
+
+    final store = widget.profiles;
+    if (store == null) {
+      if (_disposed || !mounted || seq != _compareSeq) return;
+      setState(() {
+        _compareSignature = signature;
+        _compareProfileId = null;
+        _setCompareResult(
+          compareRequiredMods(
+            session.requiredMods,
+            const <ModFile>[],
+            ignoredMods: _ignoredMods.ignoredMods,
+          ),
+        );
+        _compareLoading = false;
+      });
+      return;
+    }
+    try {
+      await _ignoredMods.load();
+    } catch (_) {
+      // Unreadable ignored-mods storage behaves like an empty set.
+    }
+    if (_disposed || !mounted || seq != _compareSeq) return;
+    try {
+      await store.load();
+    } catch (_) {
+      // Fall through with whatever profiles are available.
+    }
+    if (_disposed || !mounted || seq != _compareSeq) return;
+    final profiles = store.profiles;
+    if (profiles.isEmpty) {
+      setState(() {
+        _compareSignature = signature;
+        _compareProfileId = null;
+        _setCompareResult(
+          compareRequiredMods(
+            session.requiredMods,
+            const <ModFile>[],
+            ignoredMods: _ignoredMods.ignoredMods,
+          ),
+        );
+        _compareLoading = false;
+      });
+      return;
+    }
+
+    String? selectedId = keepSelectedProfile ? _compareProfileId : null;
+    if (selectedId == null ||
+        !profiles.any((profile) => profile.id == selectedId)) {
+      selectedId = _defaultCompareProfileId(session, profiles);
+    }
+    final profile = profiles.firstWhere((item) => item.id == selectedId);
+
+    var localMods = const <ModFile>[];
+    String? error;
+    try {
+      final service = FolderService.fixed(profile.folderUriOrPath);
+      final status = await service.checkAccess();
+      if (status == FolderAccessStatus.accessible) {
+        localMods = await service.listModFiles();
+      } else if (status == FolderAccessStatus.notSet) {
+        error = 'Profile "${profile.name}" has no mods folder yet.';
+      } else {
+        error =
+            'The mods folder for "${profile.name}" is not accessible right '
+            'now.';
+      }
+    } catch (folderError) {
+      error = folderErrorText(folderError);
+    }
+    if (_disposed || !mounted || seq != _compareSeq) return;
+    final current = _lanSession;
+    if (current == null || _sessionCompareSignature(current) != signature) {
+      return;
+    }
+    setState(() {
+      _compareSignature = signature;
+      _compareProfileId = profile.id;
+      _setCompareResult(
+        compareRequiredMods(
+          session.requiredMods,
+          localMods,
+          ignoredMods: _ignoredMods.ignoredMods,
+        ),
+      );
+      _compareLoading = false;
+      _compareError = error;
+    });
+  }
+
+  void _onSelectCompareProfile(String? profileId) {
+    if (profileId == null || profileId == _compareProfileId) return;
+    setState(() => _compareProfileId = profileId);
+    unawaited(_refreshCompareMods(keepSelectedProfile: true));
+  }
+
+  Future<void> _copyMissingMods(List<String> names) async {
+    if (names.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: names.join('\n')));
+    _showSnack(
+      'Copied ${names.length} missing/disabled mod '
+      '${names.length == 1 ? 'name' : 'names'}.',
+    );
+  }
+
+  Future<({FolderService service, List<ModFile> files})> _loadActionFolder(
+    ModProfile profile,
+  ) async {
+    final service = FolderService.fixed(profile.folderUriOrPath);
+    final status = await service.checkAccess();
+    if (status == FolderAccessStatus.notSet) {
+      throw FolderOperationException(
+        'Profile "${profile.name}" has no mods folder yet.',
+      );
+    }
+    if (status != FolderAccessStatus.accessible) {
+      throw FolderOperationException(
+        'The mods folder for "${profile.name}" is not accessible right now.',
+      );
+    }
+    return (service: service, files: await service.listModFiles());
+  }
+
+  Future<void> _enableDisabledMods() async {
+    final result = _compareResult;
+    if (_modActionBusy || result == null || result.disabled.isEmpty) return;
+    final profile = _currentCompareProfile();
+    if (profile == null) {
+      _showSnack('Choose a profile to compare first.', isError: true);
+      return;
+    }
+    final targets = List<String>.of(result.disabled);
+    setState(() => _modActionBusy = true);
+    var enabled = 0;
+    final failed = <String>[];
+    try {
+      final folder = await _loadActionFolder(profile);
+      for (final name in targets) {
+        final disabledName = disabledNameFor(name).toLowerCase();
+        ModFile? match;
+        for (final file in folder.files) {
+          if (!file.isEnabled && file.name.toLowerCase() == disabledName) {
+            match = file;
+            break;
+          }
+        }
+        if (match == null) {
+          failed.add(name);
+          continue;
+        }
+        try {
+          await folder.service.toggleEnabled(match);
+          enabled++;
+        } catch (_) {
+          failed.add(name);
+        }
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _modActionBusy = false);
+      _showSnack(
+        'Could not enable disabled mods: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _modActionBusy = false);
+    await _refreshCompareMods(keepSelectedProfile: true);
+    if (!mounted) return;
+    if (failed.isEmpty) {
+      _showSnack('Enabled $enabled disabled ${enabled == 1 ? 'mod' : 'mods'}.');
+    } else if (enabled > 0) {
+      _showSnack(
+        'Enabled $enabled disabled '
+        '${enabled == 1 ? 'mod' : 'mods'}; could not enable '
+        '${failed.join(', ')}.',
+        isError: true,
+      );
+    } else {
+      _showSnack('Could not enable: ${failed.join(', ')}.', isError: true);
+    }
+  }
+
+  void _onToggleExtraSelection(String name, bool? selected) {
+    final key = name.toLowerCase();
+    setState(() {
+      if (selected == true) {
+        _selectedExtras.add(key);
+      } else {
+        _selectedExtras.remove(key);
+      }
+    });
+  }
+
+  Future<void> _ignoreExtraAlways(String name) async {
+    try {
+      await _ignoredMods.add(name);
+    } catch (error) {
+      if (!mounted) return;
+      _showSnack(
+        'Could not save the ignored mod: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+      return;
+    }
+    if (!mounted) return;
+    _showSnack('$name will be ignored for LAN checks on this device.');
+  }
+
+  Future<void> _disableSelectedExtras() async {
+    final result = _compareResult;
+    if (_modActionBusy || result == null) return;
+    final selected = <String>[
+      for (final name in result.extras)
+        if (_selectedExtras.contains(name.toLowerCase())) name,
+    ];
+    if (selected.isEmpty) return;
+    final profile = _currentCompareProfile();
+    if (profile == null) {
+      _showSnack('Choose a profile to compare first.', isError: true);
+      return;
+    }
+    final wanted = selected.map((name) => name.toLowerCase()).toSet();
+    setState(() => _modActionBusy = true);
+    var disabled = 0;
+    final failed = <String>[];
+    try {
+      final folder = await _loadActionFolder(profile);
+      for (final file in folder.files) {
+        if (!file.isEnabled) continue;
+        final key = file.name.toLowerCase();
+        if (!wanted.contains(key)) continue;
+        try {
+          await folder.service.toggleEnabled(file);
+          disabled++;
+          wanted.remove(key);
+        } catch (_) {
+          failed.add(file.name);
+        }
+      }
+      for (final name in selected) {
+        if (wanted.contains(name.toLowerCase()) &&
+            !failed.any((item) => item.toLowerCase() == name.toLowerCase())) {
+          failed.add(name);
+        }
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _modActionBusy = false);
+      _showSnack(
+        'Could not disable selected mods: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _modActionBusy = false;
+      _selectedExtras.clear();
+    });
+    await _refreshCompareMods(keepSelectedProfile: true);
+    if (!mounted) return;
+    if (failed.isEmpty) {
+      _showSnack(
+        'Temporarily disabled $disabled extra ${disabled == 1 ? 'mod' : 'mods'}.',
+      );
+    } else if (disabled > 0) {
+      _showSnack(
+        'Temporarily disabled $disabled extra '
+        '${disabled == 1 ? 'mod' : 'mods'}; could not disable '
+        '${failed.join(', ')}.',
+        isError: true,
+      );
+    } else {
+      _showSnack('Could not disable: ${failed.join(', ')}.', isError: true);
+    }
+  }
+
+  Future<void> _openIgnoredModsDialog() async {
+    try {
+      await _ignoredMods.load();
+    } catch (_) {
+      // The store falls back to an empty set on unreadable storage.
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final names = _ignoredMods.ignoredModNames;
+            return AlertDialog(
+              key: const ValueKey('lan-ignored-dialog'),
+              title: const Text('Client-side ignored mods'),
+              content: SizedBox(
+                width: 420,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'These mods are hidden from LAN Extras warnings on this '
+                      'device only.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 10),
+                    if (names.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'No Client-side ignored mods.',
+                          key: ValueKey('lan-ignored-empty'),
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 280),
+                        child: ListView(
+                          shrinkWrap: true,
+                          children: [
+                            for (final name in names)
+                              ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(name),
+                                trailing: TextButton(
+                                  key: ValueKey('lan-unignore-$name'),
+                                  onPressed: () async {
+                                    try {
+                                      await _ignoredMods.remove(name);
+                                    } catch (error) {
+                                      if (mounted) {
+                                        _showSnack(
+                                          'Could not unignore $name: '
+                                          '${friendlyCloudError(error)}',
+                                          isError: true,
+                                        );
+                                      }
+                                    }
+                                    if (dialogContext.mounted) {
+                                      setDialogState(() {});
+                                    }
+                                  },
+                                  child: const Text('Unignore'),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  key: const ValueKey('lan-ignored-close'),
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _requestMissingMods(List<String> names) async {
+    if (_requestingMissing || names.isEmpty) return;
+    setState(() => _requestingMissing = true);
+    try {
+      await widget.cloud.sendLanModRequest(
+        groupId: widget.groupId,
+        missingMods: names,
+      );
+      if (!mounted) return;
+      _showSnack(
+        'Requested ${names.length} missing '
+        '${names.length == 1 ? 'mod' : 'mods'} from the host.',
+      );
+    } catch (error) {
+      if (!mounted) return;
+      _showSnack(
+        'Could not request missing mods: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+    } finally {
+      if (mounted) setState(() => _requestingMissing = false);
+    }
+  }
+
+  void _onLanModRequest(LanModRequest request) {
+    if (_disposed || !mounted) return;
+    final session = _lanSession;
+    if (session == null || session.hostId != widget.cloud.userId) return;
+    if (request.requesterId.isEmpty ||
+        request.requesterId == widget.cloud.userId ||
+        request.missingMods.isEmpty) {
+      return;
+    }
+    setState(() {
+      _lanModRequests.removeWhere(
+        (item) => item.requesterId == request.requesterId,
+      );
+      _lanModRequests.add(request);
+    });
+  }
+
+  Future<void> _sendMissingMods(LanModRequest request) async {
+    if (_startingSend) return;
+    final session = _lanSession;
+    String? profileId = _compareProfileId;
+    final store = widget.profiles;
+    if (profileId == null && store != null) {
+      try {
+        await store.load();
+      } catch (_) {
+        // Fall through with whatever profiles are already loaded.
+      }
+      if (!mounted) return;
+      final profiles = store.profiles;
+      if (profiles.isNotEmpty && session != null) {
+        profileId = _defaultCompareProfileId(session, profiles);
+      }
+    }
+    final prefill = SendModPrefill(
+      recipientUsername: request.requesterName,
+      profileId: profileId,
+      onlyFileNames: List<String>.of(request.missingMods),
+      loader: session?.loader,
+      mcVersion: session?.mcVersion,
+    );
+    setState(() => _startingSend = true);
+    try {
+      await widget.onSendMod(widget.groupId, prefill: prefill);
+    } finally {
+      if (mounted) setState(() => _startingSend = false);
+    }
+    if (!mounted) return;
+    // On desktop the shell pops this screen and switches to the Send Mod tab.
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    setState(() {
+      _lanModRequests.removeWhere(
+        (item) => item.requesterId == request.requesterId,
+      );
+    });
+    await _load(showSpinner: false);
+  }
+
+  void _onTunnelUnexpectedDisconnect(String reason) {
+    if (_disposed || !mounted) return;
+    final wasHosting = _hostingWithTunnel || _lanStarting;
+    _hostingWithTunnel = false;
+    _resetCompareState();
+    setState(() {
+      _lanStarting = false;
+      _lanStartingLabel = null;
+      _lanStopping = false;
+      _lanSession = null;
+      _lanHostUsername = null;
+      _lanLoading = false;
+      _lanModRequests.clear();
+    });
+    if (wasHosting) {
+      // Best-effort cleanup of the hosted lan_sessions row.
+      unawaited(_stopLanSessionRowQuietly());
+    }
+    _showSnack('LAN tunnel disconnected: $reason', isError: true);
+  }
+
+  Future<void> _stopLanSessionRowQuietly() async {
+    try {
+      await widget.cloud.stopLanSession(widget.groupId);
+    } catch (_) {
+      // Best effort only.
+    }
+  }
+
+  /// Stops any local tunnel and, when this screen started it, removes the DB
+  /// row. Best effort and safe to call more than once.
   Future<void> _cleanupForExit() async {
-    final removeRow = _hostingWithBore || _lanStarting;
-    _hostingWithBore = false;
+    final removeRow = _hostingWithTunnel || _lanStarting;
+    _hostingWithTunnel = false;
     await _tunnel.stop();
     if (removeRow) {
-      try {
-        await widget.cloud.stopLanSession(widget.groupId);
-      } catch (_) {
-        // Best effort during dispose / app exit.
-      }
+      await _stopLanSessionRowQuietly();
     }
   }
 
@@ -231,7 +855,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     if (_lanStarting || _lanStopping) return;
     final request = await showDialog<_LanStartRequest>(
       context: context,
-      builder: (_) => _LanHostDialog(isWindows: _isWindowsPlatform),
+      builder: (_) => _LanHostDialog(
+        isAndroid: _isAndroidPlatform,
+        profiles: widget.profiles,
+      ),
     );
     if (request == null || _disposed || !mounted) return;
     await _startLanSession(request);
@@ -253,7 +880,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
       if (usedBore) {
         address = await _tunnel.start(port: request.borePort!);
         startedBore = true;
-        _hostingWithBore = true;
+        _hostingWithTunnel = true;
         if (_disposed || !mounted) {
           await _cleanupForExit();
           return;
@@ -265,6 +892,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
         groupId: widget.groupId,
         address: address,
         note: request.note,
+        mcVersion: request.mcVersion,
+        loader: request.loader,
+        requiredMods: request.requiredMods,
       );
       if (_disposed || !mounted) {
         if (startedBore) {
@@ -287,14 +917,25 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
         _lanHostUsername = widget.cloud.username;
       });
       if (!session.isActive) {
-        _hostingWithBore = false;
+        _hostingWithTunnel = false;
         await _tunnel.stop();
       }
-      _showSnack('LAN session is live at ${session.address}.');
-      if (_lanSession != null) unawaited(_resolveHostUsername(session));
+      var message = 'LAN session is live at ${session.address}.';
+      if (_isAndroidPlatform &&
+          usedBore &&
+          _tunnel.foregroundServiceGranted == false) {
+        message =
+            '$message Tip: exclude ModSync from battery optimization so '
+            'Android keeps the tunnel alive while you play.';
+      }
+      _showSnack(message);
+      if (_lanSession != null) {
+        unawaited(_resolveHostUsername(session));
+        unawaited(_refreshCompareMods());
+      }
     } catch (error) {
-      if (startedBore || _hostingWithBore) {
-        _hostingWithBore = false;
+      if (startedBore || _hostingWithTunnel) {
+        _hostingWithTunnel = false;
         await _tunnel.stop();
       }
       if (_disposed || !mounted) return;
@@ -322,15 +963,17 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     });
     try {
       await widget.cloud.stopLanSession(widget.groupId);
-      if (_hostingWithBore) {
-        _hostingWithBore = false;
+      if (_hostingWithTunnel) {
+        _hostingWithTunnel = false;
         await _tunnel.stop();
       }
       if (_disposed || !mounted) return;
+      _resetCompareState();
       setState(() {
         _lanStopping = false;
         _lanSession = null;
         _lanHostUsername = null;
+        _lanModRequests.clear();
       });
       _showSnack('LAN session stopped.');
     } catch (error) {
@@ -746,6 +1389,14 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
               ],
             ),
             const SizedBox(height: 10),
+            if (session != null &&
+                session.hostId == widget.cloud.userId &&
+                _lanModRequests.isNotEmpty) ...[
+              for (final request in _lanModRequests) ...[
+                _buildLanModRequestBanner(theme, request),
+                const SizedBox(height: 10),
+              ],
+            ],
             if (_lanStarting) ...[
               Row(
                 key: const ValueKey('lan-starting'),
@@ -808,6 +1459,61 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                   fontWeight: FontWeight.w600,
                 ),
               ),
+              if ((session.loader ?? '').isNotEmpty ||
+                  (session.mcVersion ?? '').isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if ((session.loader ?? '').isNotEmpty)
+                      Tag(
+                        session.loader!,
+                        icon: Icons.memory_outlined,
+                        background: colors.primaryContainer,
+                        foreground: colors.onPrimaryContainer,
+                      ),
+                    if ((session.mcVersion ?? '').isNotEmpty)
+                      Tag(
+                        'Minecraft ${session.mcVersion}',
+                        icon: Icons.videogame_asset_outlined,
+                      ),
+                  ],
+                ),
+              ],
+              if (_isAndroidPlatform &&
+                  _hostingWithTunnel &&
+                  _tunnel.foregroundServiceGranted == false) ...[
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.notifications_off_outlined,
+                        size: 15,
+                        color: colors.error,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'Notifications are off: exclude ModSync from battery '
+                        'optimization so Android keeps the tunnel alive while '
+                        'you play.',
+                        key: const ValueKey('lan-battery-hint'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.error,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (session.requiredMods.isNotEmpty)
+                _buildRequiredModsSection(theme, session),
               if (session.note != null && session.note!.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Row(
@@ -904,13 +1610,9 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                 const SizedBox(height: 8),
               ],
               Text(
-                _isWindowsPlatform
-                    ? 'Host a Minecraft LAN world for this group: ModSync can '
-                          'tunnel your LAN port automatically with bore, or '
-                          'share a manual playit.gg / e4mc / ZeroTier address.'
-                    : 'Host a Minecraft LAN world for this group: paste a '
-                          'public playit.gg / e4mc / ZeroTier address so '
-                          'everyone can join.',
+                'Host a Minecraft LAN world for this group: ModSync can tunnel '
+                'your LAN port automatically with bore on Android and Windows, '
+                'or share a manual playit.gg / e4mc / ZeroTier address.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                   height: 1.35,
@@ -928,6 +1630,393 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLanModRequestBanner(ThemeData theme, LanModRequest request) {
+    final colors = theme.colorScheme;
+    final count = request.missingMods.length;
+    final text =
+        '@${request.requesterName} needs $count '
+        '${count == 1 ? 'mod' : 'mods'} to join LAN: '
+        '${request.missingMods.join(', ')}';
+    return Container(
+      key: ValueKey('lan-mod-request-${request.requesterId}'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.secondaryContainer,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  Icons.help_outline,
+                  size: 18,
+                  color: colors.onSecondaryContainer,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  text,
+                  key: ValueKey('lan-mod-request-text-${request.requesterId}'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSecondaryContainer,
+                    fontWeight: FontWeight.w600,
+                    height: 1.3,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.tonalIcon(
+              key: ValueKey('lan-send-missing-${request.requesterId}'),
+              onPressed: _startingSend ? null : () => _sendMissingMods(request),
+              icon: const Icon(Icons.send_outlined, size: 16),
+              label: const Text('Send Missing Mods'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRequiredModsSection(ThemeData theme, LanSession session) {
+    final colors = theme.colorScheme;
+    final result = _compareResult;
+    final profiles = widget.profiles?.profiles ?? const <ModProfile>[];
+    final isHost = session.hostId == widget.cloud.userId;
+    final ready = result?.isReady ?? false;
+    final missing = result?.missing.length ?? session.requiredMods.length;
+    final disabled = result?.disabled.length ?? 0;
+    final actionBusy = _modActionBusy || _compareLoading;
+    final ignoredCount = _ignoredMods.ignoredModNames.length;
+    final selectedExtrasCount =
+        result?.extras
+            .where((name) => _selectedExtras.contains(name.toLowerCase()))
+            .length ??
+        0;
+    final selectedId =
+        _compareProfileId != null &&
+            profiles.any((profile) => profile.id == _compareProfileId)
+        ? _compareProfileId
+        : null;
+    final Tag statusTag = _compareLoading && result == null
+        ? const Tag('Checking...', icon: Icons.hourglass_top_outlined)
+        : ready && result != null
+        ? Tag(
+            'Ready',
+            key: const ValueKey('lan-mods-ready'),
+            icon: Icons.check_circle_outline,
+            background: colors.tertiaryContainer,
+            foreground: colors.onTertiaryContainer,
+          )
+        : Tag(
+            'Missing $missing / Disabled $disabled',
+            key: const ValueKey('lan-mods-status'),
+            icon: Icons.error_outline,
+            background: colors.errorContainer,
+            foreground: colors.onErrorContainer,
+          );
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Material(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
+        child: Theme(
+          data: theme.copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            key: const ValueKey('lan-required-mods-expansion'),
+            initiallyExpanded: true,
+            tilePadding: const EdgeInsets.symmetric(horizontal: 10),
+            childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+            title: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Required Mods (${session.requiredMods.length})',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                statusTag,
+              ],
+            ),
+            children: [
+              if (profiles.isNotEmpty)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Compare with profile',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: DropdownButton<String>(
+                        key: const ValueKey('lan-compare-profile'),
+                        value: selectedId,
+                        hint: const Text('Profile'),
+                        isDense: true,
+                        isExpanded: true,
+                        items: [
+                          for (final profile in profiles)
+                            DropdownMenuItem<String>(
+                              value: profile.id,
+                              child: Text(
+                                profile.name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: _compareLoading
+                            ? null
+                            : _onSelectCompareProfile,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Add a local profile to compare required mods '
+                    'automatically.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              if (_compareLoading)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    children: [
+                      const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Checking your profile...',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (_compareError != null) ...[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    _compareError!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.error,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+              ],
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final name in session.requiredMods)
+                    _RequiredModBadge(
+                      name: name,
+                      status: _requiredModStatus(name, result),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (result != null && result.disabled.isNotEmpty)
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('lan-enable-disabled'),
+                      onPressed: actionBusy ? null : _enableDisabledMods,
+                      icon: const Icon(
+                        Icons.playlist_add_check_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        'Enable Disabled (${result.disabled.length})',
+                      ),
+                    ),
+                  OutlinedButton.icon(
+                    key: const ValueKey('lan-copy-missing'),
+                    onPressed:
+                        result != null && result.missingOrDisabled.isNotEmpty
+                        ? () => _copyMissingMods(result.missingOrDisabled)
+                        : null,
+                    icon: const Icon(Icons.copy_outlined, size: 18),
+                    label: const Text('Copy Missing'),
+                  ),
+                  if (!isHost && result != null && result.missing.isNotEmpty)
+                    FilledButton.icon(
+                      key: const ValueKey('lan-request-missing'),
+                      onPressed: _requestingMissing
+                          ? null
+                          : () => _requestMissingMods(result.missing),
+                      icon: _requestingMissing
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.outbox_outlined, size: 18),
+                      label: Text(
+                        _requestingMissing
+                            ? 'Requesting...'
+                            : 'Request Missing',
+                      ),
+                    ),
+                ],
+              ),
+              if (result != null && result.extras.isNotEmpty) ...[
+                const Divider(height: 22),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Extras (${result.extras.length})',
+                        key: const ValueKey('lan-extras-header'),
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      key: const ValueKey('lan-disable-selected'),
+                      onPressed: actionBusy || selectedExtrasCount == 0
+                          ? null
+                          : _disableSelectedExtras,
+                      child: const Text('Disable Selected'),
+                    ),
+                  ],
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Optional enabled mods not listed as required. They may be '
+                    'disabled temporarily before joining.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.3,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final name in result.extras)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surface,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          key: ValueKey('lan-extra-checkbox-$name'),
+                          value: _selectedExtras.contains(name.toLowerCase()),
+                          visualDensity: VisualDensity.compact,
+                          onChanged: actionBusy
+                              ? null
+                              : (value) => _onToggleExtraSelection(name, value),
+                        ),
+                        Expanded(
+                          child: Text(
+                            name,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ),
+                        Tooltip(
+                          message: 'Ignore always (Client-side)',
+                          child: TextButton(
+                            key: ValueKey('lan-ignore-extra-$name'),
+                            onPressed: actionBusy
+                                ? null
+                                : () => _ignoreExtraAlways(name),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                            ),
+                            child: const Text('Ignore always (Client-side)'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+              if (result != null && result.ignoredExtras.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '${result.ignoredExtras.length} extra '
+                    '${result.ignoredExtras.length == 1 ? 'mod is' : 'mods are'} '
+                    'hidden as Client-side ignored.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton.icon(
+                    key: const ValueKey('lan-manage-ignored'),
+                    onPressed: actionBusy ? null : _openIgnoredModsDialog,
+                    icon: const Icon(Icons.visibility_off_outlined, size: 16),
+                    label: Text('Client-side ignored ($ignoredCount)'),
+                  ),
+                  Text(
+                    'Enable disabled mods, disable extras, or request missing '
+                    'mods from the host.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1352,25 +2441,117 @@ class _RecipientStatusTag extends StatelessWidget {
   }
 }
 
+enum _RequiredModStatus { matched, disabled, missing }
+
+_RequiredModStatus _requiredModStatus(
+  String name,
+  RequiredModsComparison? result,
+) {
+  if (result == null) return _RequiredModStatus.missing;
+  final key = name.toLowerCase();
+  if (result.matched.any((item) => item.toLowerCase() == key)) {
+    return _RequiredModStatus.matched;
+  }
+  if (result.disabled.any((item) => item.toLowerCase() == key)) {
+    return _RequiredModStatus.disabled;
+  }
+  return _RequiredModStatus.missing;
+}
+
+class _RequiredModBadge extends StatelessWidget {
+  const _RequiredModBadge({required this.name, required this.status});
+
+  final String name;
+  final _RequiredModStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final (
+      Color background,
+      Color foreground,
+      IconData icon,
+    ) = switch (status) {
+      _RequiredModStatus.matched => (
+        colors.tertiaryContainer,
+        colors.onTertiaryContainer,
+        Icons.check_circle_outline,
+      ),
+      _RequiredModStatus.disabled => (
+        colors.secondaryContainer,
+        colors.onSecondaryContainer,
+        Icons.toggle_off_outlined,
+      ),
+      _RequiredModStatus.missing => (
+        colors.errorContainer,
+        colors.onErrorContainer,
+        Icons.cancel_outlined,
+      ),
+    };
+    return Container(
+      key: ValueKey('lan-mod-badge-${status.name}-$name'),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 260),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: foreground),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: foreground,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// What the Host LAN dialog asks the screen to start.
 class _LanStartRequest {
-  const _LanStartRequest({this.borePort, this.manualAddress, this.note});
+  const _LanStartRequest({
+    this.borePort,
+    this.manualAddress,
+    this.note,
+    this.mcVersion,
+    this.loader,
+    this.requiredMods = const <String>[],
+  });
 
-  /// Local Minecraft LAN port for the built-in bore tunnel (Windows only).
+  /// Local Minecraft LAN port for the built-in pure-Dart bore client.
   final int? borePort;
 
   /// Public `host:port` address for manual sharing (playit.gg / e4mc / ZeroTier).
   final String? manualAddress;
 
   final String? note;
+  final String? mcVersion;
+  final String? loader;
+  final List<String> requiredMods;
 }
 
-/// Host LAN dialog: Windows offers the bore tunnel plus a collapsible manual
-/// address section; Android only offers manual address sharing.
+/// Host LAN dialog: LAN port + Start Tunnel on BOTH Android and Windows,
+/// optional metadata/Required Mods from a local profile, plus a collapsible
+/// manual address fallback.
 class _LanHostDialog extends StatefulWidget {
-  const _LanHostDialog({required this.isWindows});
+  const _LanHostDialog({required this.isAndroid, this.profiles});
 
-  final bool isWindows;
+  final bool isAndroid;
+  final ProfileStore? profiles;
 
   @override
   State<_LanHostDialog> createState() => _LanHostDialogState();
@@ -1380,28 +2561,155 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   final TextEditingController _port = TextEditingController();
   final TextEditingController _manual = TextEditingController();
   final TextEditingController _note = TextEditingController();
+  final TextEditingController _mcVersion = TextEditingController();
+  final TextEditingController _loader = TextEditingController();
+
   String? _error;
+  bool _loadingProfile = false;
+  String? _selectedProfileId;
+  List<String> _profileMods = const <String>[];
+  final Set<String> _selectedMods = <String>{};
+  bool? _notificationGranted;
+  String? _profileMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.isAndroid) {
+      unawaited(_checkNotificationPermission());
+    }
+    final store = widget.profiles;
+    if (store != null) {
+      unawaited(
+        store.load().then((_) {
+          if (mounted) setState(() {});
+        }),
+      );
+    }
+  }
 
   @override
   void dispose() {
     _port.dispose();
     _manual.dispose();
     _note.dispose();
+    _mcVersion.dispose();
+    _loader.dispose();
     super.dispose();
   }
 
-  String? _noteOrNull() => normalizeLanNote(_note.text);
+  Future<void> _checkNotificationPermission() async {
+    final granted =
+        await AndroidTunnelForegroundService.isNotificationPermissionGranted();
+    if (!mounted) return;
+    setState(() => _notificationGranted = granted);
+  }
 
-  void _submitBore() {
+  Future<void> _loadProfileMods(String? profileId) async {
+    final store = widget.profiles;
+    if (store == null || profileId == null || _loadingProfile) return;
+    final ModProfile? found = store.profileById(profileId);
+    if (found == null) return;
+    final profile = found;
+    setState(() {
+      _selectedProfileId = profileId;
+      _loadingProfile = true;
+      _error = null;
+      _profileMessage = null;
+      _profileMods = const <String>[];
+      _selectedMods.clear();
+    });
+    try {
+      final service = FolderService.fixed(profile.folderUriOrPath);
+      final status = await service.checkAccess();
+      if (!mounted) return;
+      if (status == FolderAccessStatus.notSet) {
+        setState(() {
+          _loadingProfile = false;
+          _profileMessage = 'Profile "${profile.name}" has no mods folder yet.';
+        });
+        return;
+      }
+      if (status == FolderAccessStatus.permissionLost) {
+        setState(() {
+          _loadingProfile = false;
+          _profileMessage =
+              'The mods folder for "${profile.name}" is not accessible '
+              'right now.';
+        });
+        return;
+      }
+      final files = await service.listModFiles();
+      final enabled = sanitizeRequiredMods(<String>[
+        for (final file in files)
+          if (file.isEnabled) file.name,
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _loadingProfile = false;
+        _profileMods = enabled;
+        _selectedMods
+          ..clear()
+          ..addAll(enabled);
+        _mcVersion.text = profile.mcVersion;
+        _loader.text = profile.loader;
+        _profileMessage = enabled.isEmpty
+            ? 'Profile "${profile.name}" has no enabled .jar mods to require.'
+            : null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadingProfile = false;
+        _profileMessage = folderErrorText(error);
+      });
+    }
+  }
+
+  void _toggleMod(String name, bool selected) {
+    setState(() {
+      if (selected) {
+        _selectedMods.add(name);
+      } else {
+        _selectedMods.remove(name);
+      }
+    });
+  }
+
+  void _selectAllMods() {
+    setState(() {
+      _selectedMods
+        ..clear()
+        ..addAll(_profileMods);
+    });
+  }
+
+  void _clearMods() {
+    setState(_selectedMods.clear);
+  }
+
+  _LanStartRequest _buildRequest({int? borePort, String? manualAddress}) {
+    return _LanStartRequest(
+      borePort: borePort,
+      manualAddress: manualAddress,
+      note: normalizeLanNote(_note.text),
+      mcVersion: normalizeLanMeta(_mcVersion.text),
+      loader: normalizeLanMeta(_loader.text),
+      requiredMods: sanitizeRequiredMods(<String>[
+        for (final mod in _profileMods)
+          if (_selectedMods.contains(mod)) mod,
+      ]),
+    );
+  }
+
+  void _submitTunnel() {
     final problem = validateLanPort(_port.text);
     if (problem != null) {
       setState(() => _error = problem);
       return;
     }
     final port = int.parse(_port.text.trim());
-    Navigator.of(
-      context,
-    ).pop(_LanStartRequest(borePort: port, note: _noteOrNull()));
+    Navigator.of(context).pop(_buildRequest(borePort: port));
   }
 
   void _submitManual() {
@@ -1411,29 +2719,21 @@ class _LanHostDialogState extends State<_LanHostDialog> {
       setState(() => _error = problem);
       return;
     }
-    Navigator.of(
-      context,
-    ).pop(_LanStartRequest(manualAddress: raw.trim(), note: _noteOrNull()));
-  }
-
-  Widget _noteField() {
-    return TextField(
-      key: const ValueKey('lan-note-field'),
-      controller: _note,
-      maxLength: lanNoteMaxLength,
-      textInputAction: TextInputAction.done,
-      decoration: const InputDecoration(
-        labelText: 'Note (optional)',
-        hintText: 'e.g. 1.20.1 Fabric',
-        counterText: '',
-      ),
-    );
+    Navigator.of(context).pop(_buildRequest(manualAddress: raw.trim()));
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final profiles = widget.profiles?.profiles ?? const <ModProfile>[];
+    final selectedProfileValid =
+        _selectedProfileId != null &&
+            profiles.any((profile) => profile.id == _selectedProfileId)
+        ? _selectedProfileId
+        : null;
+    final permissionsDenied = _notificationGranted == false;
+
     return AlertDialog(
       key: const ValueKey('lan-session-dialog'),
       scrollable: true,
@@ -1444,43 +2744,270 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (widget.isWindows) ...[
+            Text(
+              'Share your Minecraft LAN world with this group. ModSync '
+              'tunnels your LAN port with the built-in bore client (Java '
+              'Edition / TCP), or you can share a manual address.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+                height: 1.35,
+              ),
+            ),
+            if (widget.isAndroid) ...[
+              const SizedBox(height: 10),
+              Container(
+                key: const ValueKey('lan-battery-note'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: permissionsDenied
+                      ? colors.errorContainer
+                      : colors.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        permissionsDenied
+                            ? Icons.notifications_off_outlined
+                            : Icons.battery_saver_outlined,
+                        size: 16,
+                        color: permissionsDenied
+                            ? colors.onErrorContainer
+                            : colors.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        permissionsDenied
+                            ? 'Notifications are off: the tunnel still works, '
+                                  'but Android may stop it in the background. '
+                                  'Exclude ModSync from battery optimization '
+                                  'while hosting.'
+                            : 'Tip: keep ModSync unrestricted in Android battery '
+                                  'settings while hosting so the tunnel stays '
+                                  'alive when you switch to Minecraft.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: permissionsDenied
+                              ? colors.onErrorContainer
+                              : colors.onSurfaceVariant,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('lan-port-field'),
+              controller: _port,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              maxLength: 5,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: 'LAN Port',
+                hintText: 'e.g. 54321',
+                helperText:
+                    'Minecraft chat shows this port after "Open to LAN".',
+                counterText: '',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('lan-note-field'),
+              controller: _note,
+              maxLength: lanNoteMaxLength,
+              textInputAction: TextInputAction.done,
+              decoration: const InputDecoration(
+                labelText: 'Note (optional)',
+                hintText: 'e.g. 1.20.1 Fabric',
+                counterText: '',
+              ),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              key: const ValueKey('lan-start-tunnel'),
+              onPressed: _loadingProfile ? null : _submitTunnel,
+              icon: const Icon(Icons.lan_outlined, size: 18),
+              label: const Text('Start Tunnel'),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'REQUIRED MODS (optional)',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: colors.onSurfaceVariant,
+                letterSpacing: 0.6,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 4),
+            if (widget.profiles != null && profiles.isNotEmpty)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Load from profile',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: DropdownButton<String>(
+                      key: const ValueKey('lan-profile-picker'),
+                      value: selectedProfileValid,
+                      hint: const Text('Select profile'),
+                      isDense: true,
+                      isExpanded: true,
+                      items: [
+                        for (final profile in profiles)
+                          DropdownMenuItem<String>(
+                            value: profile.id,
+                            child: Text(
+                              profile.name,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: _loadingProfile
+                          ? null
+                          : (id) => unawaited(_loadProfileMods(id)),
+                    ),
+                  ),
+                ],
+              )
+            else
               Text(
-                'Share your Minecraft LAN world with this group. bore opens a '
-                'public TCP tunnel to your local LAN port - no router setup '
-                'or admin rights needed.',
+                'Create a local profile on the Profiles tab to prefill '
+                'required mods.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
-                  height: 1.35,
                 ),
               ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const ValueKey('lan-port-field'),
-                controller: _port,
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                maxLength: 5,
-                textInputAction: TextInputAction.next,
-                decoration: const InputDecoration(
-                  labelText: 'Minecraft LAN port',
-                  hintText: 'e.g. 54321',
-                  helperText:
-                      'Minecraft chat shows this port after "Open to LAN".',
-                  counterText: '',
+            const SizedBox(height: 4),
+            if (_loadingProfile)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Reading profile mods...',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 8),
-              _noteField(),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                key: const ValueKey('lan-start-bore'),
-                onPressed: _submitBore,
-                icon: const Icon(Icons.lan_outlined, size: 18),
-                label: const Text('Start bore Tunnel'),
+            if (_profileMessage != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  _profileMessage!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    height: 1.3,
+                  ),
+                ),
               ),
+            if (_profileMods.isNotEmpty) ...[
               const SizedBox(height: 8),
-              ExpansionTile(
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${_selectedMods.length} of ${_profileMods.length} '
+                      'selected',
+                      key: const ValueKey('lan-mods-count'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('lan-mods-select-all'),
+                    onPressed: _loadingProfile ? null : _selectAllMods,
+                    child: const Text('Select All'),
+                  ),
+                  TextButton(
+                    key: const ValueKey('lan-mods-clear'),
+                    onPressed: _loadingProfile ? null : _clearMods,
+                    child: const Text('Clear'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final mod in _profileMods)
+                    FilterChip(
+                      key: ValueKey('lan-mod-chip-$mod'),
+                      label: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 200),
+                        child: Text(mod, overflow: TextOverflow.ellipsis),
+                      ),
+                      selected: _selectedMods.contains(mod),
+                      visualDensity: VisualDensity.compact,
+                      onSelected: _loadingProfile
+                          ? null
+                          : (selected) => _toggleMod(mod, selected),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('lan-mc-version-field'),
+                    controller: _mcVersion,
+                    maxLength: lanMetaMaxLength,
+                    decoration: const InputDecoration(
+                      labelText: 'Minecraft version',
+                      hintText: 'e.g. 1.20.1',
+                      counterText: '',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('lan-loader-field'),
+                    controller: _loader,
+                    maxLength: lanMetaMaxLength,
+                    decoration: const InputDecoration(
+                      labelText: 'Loader',
+                      hintText: 'e.g. Fabric',
+                      counterText: '',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Theme(
+              data: theme.copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
                 key: const ValueKey('lan-manual-expansion'),
                 tilePadding: EdgeInsets.zero,
                 childrenPadding: const EdgeInsets.only(top: 4),
@@ -1511,41 +3038,16 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                     alignment: Alignment.centerLeft,
                     child: OutlinedButton.icon(
                       key: const ValueKey('lan-share-manual'),
-                      onPressed: _submitManual,
+                      onPressed: _loadingProfile ? null : _submitManual,
                       icon: const Icon(Icons.share_outlined, size: 18),
                       label: const Text('Share Manual Address'),
                     ),
                   ),
                 ],
               ),
-            ] else ...[
-              Text(
-                'On Android, share a public address from playit.gg, e4mc or '
-                'ZeroTier with your group. Start the tunnel in that app, then '
-                'paste the host:port address here.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onSurfaceVariant,
-                  height: 1.35,
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const ValueKey('lan-manual-address-field'),
-                controller: _manual,
-                autofocus: true,
-                maxLength: 120,
-                decoration: const InputDecoration(
-                  labelText: 'Public address',
-                  hintText: 'host:port',
-                  helperText: 'For example play.example.net:25565',
-                  counterText: '',
-                ),
-              ),
-              const SizedBox(height: 8),
-              _noteField(),
-            ],
+            ),
             if (_error != null) ...[
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               InlineMessage(message: _error!, isError: true),
             ],
           ],
@@ -1557,13 +3059,6 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        if (!widget.isWindows)
-          FilledButton.icon(
-            key: const ValueKey('lan-share-manual'),
-            onPressed: _submitManual,
-            icon: const Icon(Icons.share_outlined, size: 18),
-            label: const Text('Share Address'),
-          ),
       ],
     );
   }

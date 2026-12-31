@@ -1,10 +1,11 @@
 -- ============================================================================
--- ModSync - Supabase schema for Phase 5 v1.2.0 (adds LAN Session Sharing:
--- public.lan_sessions + member/host/owner RLS + Realtime publication, plus the
--- Phase 4 users_profile trigger, invite_code hardening + backfill + generator,
--- history-cleanup delete policy and everything from Phases 2-3).
+-- ModSync - Supabase schema for Phase 6 v1.3.0 (extends LAN Session Sharing
+-- with optional mc_version / loader and required_mods jsonb array, plus the
+-- Phase 5 lan_sessions table/RLS/Realtime, Phase 4 users_profile trigger,
+-- invite_code hardening + backfill + generator, history-cleanup delete policy
+-- and everything from Phases 2-3).
 -- NON-DESTRUCTIVE + IDEMPOTENT: safe to run on a fresh project or on top of
--- an existing Phase 2/3/4 database. The public user table is always
+-- an existing Phase 2/3/4/5 database. The public user table is always
 -- `public.users_profile` (there is no separate profiles table).
 -- ============================================================================
 
@@ -133,18 +134,47 @@ create index if not exists mod_recipients_recipient_status_idx
 create index if not exists mod_recipients_transfer_id_idx
   on public.mod_recipients (transfer_id);
 
--- Phase 5: LAN Session Sharing. One live session per group (group_id is both
+-- Phase 5/6: LAN Session Sharing. One live session per group (group_id is both
 -- PK and FK, so deleting a group removes its session automatically). `address`
 -- is a public host:port such as `bore.pub:34812` or a manual playit.gg / e4mc
 -- / ZeroTier address; `note` is an optional modpack / Minecraft version hint.
+-- `mc_version`, `loader` and `required_mods` (jsonb array of .jar names) let
+-- friends compare their local profile before joining.
 create table if not exists public.lan_sessions (
   group_id uuid primary key references public.groups (id) on delete cascade,
   host_id uuid not null references auth.users (id) on delete cascade,
   address text not null,
   note text,
   is_active boolean not null default true,
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  mc_version text,
+  loader text,
+  required_mods jsonb not null default '[]'::jsonb
 );
+
+-- Phase 6: extend existing lan_sessions tables in place (safe + non-destructive).
+alter table public.lan_sessions
+  add column if not exists mc_version text;
+alter table public.lan_sessions
+  add column if not exists loader text;
+alter table public.lan_sessions
+  add column if not exists required_mods jsonb not null default '[]'::jsonb;
+
+-- Required mods must always be a JSON array. Added idempotently by name so a
+-- fresh table (which may already have it inline) and older tables both work.
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conrelid = 'public.lan_sessions'::regclass
+      and conname = 'lan_sessions_required_mods_is_array'
+  ) then
+    alter table public.lan_sessions
+      add constraint lan_sessions_required_mods_is_array
+      check (jsonb_typeof(required_mods) = 'array');
+  end if;
+end $$;
 
 -- Safety net for tables created by an earlier version of this schema.
 alter table public.users_profile
@@ -279,8 +309,8 @@ end $$;
 insert into public.app_config (key, value)
 values
   ('invite_code', 'MODSYNC'),
-  ('latest_version', '1.2.0'),
-  ('update_notes', 'Phase 5: LAN Session Sharing with bore tunnel and manual address fallback.'),
+  ('latest_version', '1.3.0'),
+  ('update_notes', 'Phase 6: pure Dart bore hosting on Android and Windows, Android tunnel notification, Required Mods check.'),
   ('update_url_android_arm64',
    'https://github.com/toyotapois/modsync/releases/latest/download/app-arm64-v8a-release.apk'),
   ('update_url_android_armv7',

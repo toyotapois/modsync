@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/cloud_models.dart';
 import '../services/cloud_service.dart';
+import '../services/ignored_mods_store.dart';
+import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/ids.dart';
@@ -14,9 +16,17 @@ import 'group_detail_screen.dart';
 /// Groups tab: list of groups the user belongs to, plus "New Group" and
 /// "Join by Code" (calls the `join_group_by_code` RPC).
 class GroupsScreen extends StatefulWidget {
-  const GroupsScreen({super.key, required this.cloud, required this.onSendMod});
+  const GroupsScreen({
+    super.key,
+    required this.cloud,
+    required this.onSendMod,
+    this.profiles,
+    this.ignoredMods,
+  });
 
   final CloudService cloud;
+  final ProfileStore? profiles;
+  final IgnoredModsStore? ignoredMods;
   final GroupSendModCallback onSendMod;
 
   @override
@@ -217,6 +227,8 @@ class GroupsScreenState extends State<GroupsScreen>
         builder: (_) => GroupDetailScreen(
           cloud: widget.cloud,
           groupId: group.id,
+          profiles: widget.profiles,
+          ignoredMods: widget.ignoredMods,
           onSendMod: widget.onSendMod,
         ),
       ),

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -10,6 +11,7 @@ import 'package:saf/saf.dart';
 import '../config.dart';
 import '../models/cloud_models.dart';
 import '../models/mod_profile.dart';
+import '../models/send_mod_prefill.dart';
 import '../services/cloud_service.dart';
 import '../services/folder_service.dart';
 import '../services/profile_store.dart';
@@ -46,6 +48,7 @@ class SendModForm extends StatefulWidget {
     required this.cloud,
     this.profiles,
     this.initialGroupId,
+    this.prefill,
     this.onSent,
     this.enableDrop = false,
     this.pickFileOverride,
@@ -56,6 +59,10 @@ class SendModForm extends StatefulWidget {
 
   /// Local profiles offered as a batch source ("Use Profile").
   final ProfileStore? profiles;
+
+  /// Optional prefill for the host's "Send Missing Mods" action (recipient
+  /// username + matching files from a local profile).
+  final SendModPrefill? prefill;
 
   /// Pre-selects this group as the recipient (used by "Send Mod" inside a
   /// group).
@@ -103,7 +110,122 @@ class _SendModFormState extends State<SendModForm> {
   void initState() {
     super.initState();
     _groupId = widget.initialGroupId;
+    final prefill = widget.prefill;
+    if (prefill != null) {
+      final recipient = prefill.recipientUsername?.trim() ?? '';
+      if (recipient.isNotEmpty) {
+        _mode = _RecipientMode.username;
+        _username.text = recipient;
+      }
+      final wantedLoader = prefill.loader?.trim().toLowerCase() ?? '';
+      if (wantedLoader.isNotEmpty) {
+        for (final loader in ModProfile.loaders) {
+          if (loader.toLowerCase() == wantedLoader) {
+            _loader = loader;
+            break;
+          }
+        }
+      }
+      final mc = prefill.mcVersion?.trim() ?? '';
+      if (mc.isNotEmpty) _mcVersion.text = mc;
+      if (prefill.profileId != null && widget.profiles != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_applyPrefill(prefill));
+        });
+      }
+    }
     _loadGroups();
+  }
+
+  /// Loads the requested missing mods from the prefilled local profile into
+  /// the selection (without requiring the user to pick them manually).
+  Future<void> _applyPrefill(SendModPrefill prefill) async {
+    final store = widget.profiles;
+    final profileId = prefill.profileId;
+    if (store == null || profileId == null) return;
+    try {
+      await store.load();
+    } catch (_) {
+      // Fall through with whatever profiles are loaded.
+    }
+    if (!mounted) return;
+    final ModProfile? found = store.profileById(profileId);
+    if (found == null) {
+      _showSnack(
+        'The local profile for these missing mods was not found. Pick files '
+        'manually.',
+      );
+      return;
+    }
+    final profile = found;
+    setState(() {
+      _loadingProfile = true;
+      _fileError = null;
+      _submitError = null;
+    });
+    try {
+      final service = FolderService.fixed(profile.folderUriOrPath);
+      final status = await service.checkAccess();
+      if (!mounted) return;
+      if (status == FolderAccessStatus.notSet) {
+        setState(() {
+          _loadingProfile = false;
+          _fileError = 'Profile "${profile.name}" has no mods folder yet.';
+        });
+        return;
+      }
+      if (status == FolderAccessStatus.permissionLost) {
+        setState(() {
+          _loadingProfile = false;
+          _fileError =
+              'The mods folder for "${profile.name}" is not accessible right '
+              'now.';
+        });
+        return;
+      }
+      final onlyKeys = prefill.onlyFileNames
+          .map((name) => name.trim().toLowerCase())
+          .where((name) => name.isNotEmpty)
+          .toSet();
+      final files = await service.listModFiles();
+      if (!mounted) return;
+      final candidates = <_PickedCandidate>[
+        for (final file in files)
+          if (file.isEnabled &&
+              (onlyKeys.isEmpty || onlyKeys.contains(file.name.toLowerCase())))
+            (
+              rawName: file.name,
+              size: file.sizeBytes,
+              read: () => _readFolderFile(file),
+            ),
+      ];
+      setState(() {
+        _loadingProfile = false;
+        _files.clear();
+        _loader ??= profile.loader;
+        if (_mcVersion.text.trim().isEmpty) _mcVersion.text = profile.mcVersion;
+      });
+      final added = _addPickedFiles(candidates);
+      if (!mounted) return;
+      if (added == 0) {
+        setState(() {
+          _fileError =
+              'No matching enabled .jar files for the requested mods were '
+              'found in "${profile.name}".';
+        });
+      } else {
+        _showSnack(
+          'Prefilled $added missing ${added == 1 ? 'mod' : 'mods'} from '
+          '"${profile.name}".',
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadingProfile = false;
+        _fileError = friendlyCloudError(error);
+      });
+    }
   }
 
   @override

@@ -1,17 +1,23 @@
 import 'dart:async';
+import 'dart:io' show exit;
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/cloud_models.dart';
+import '../models/send_mod_prefill.dart';
 import '../services/cloud_service.dart';
+import '../services/ignored_mods_store.dart';
 import '../services/inbox_actions.dart';
 import '../services/inbox_controller.dart';
+import '../services/lan_tunnel_service.dart';
 import '../services/live_popup_queue.dart';
 import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
 import '../services/update_service.dart';
+import '../services/windows_updater_service.dart';
 import '../utils/app_update.dart';
+import '../widgets/common.dart';
 import '../widgets/live_mod_popup_dialog.dart';
 import '../widgets/send_mod_dialog.dart';
 import 'groups_screen.dart';
@@ -34,19 +40,27 @@ class HomeShell extends StatefulWidget {
     super.key,
     required this.cloud,
     required this.profiles,
+    this.ignoredMods,
     this.inbox,
     this.pickFolder,
     this.updateService,
+    this.windowsUpdater,
+    this.exitApp,
     this.initialIndex = 0,
   }) : assert(initialIndex >= 0 && initialIndex <= 3);
 
   final CloudService cloud;
   final ProfileStore profiles;
 
+  /// Local Client-side ignored LAN mod names (created when omitted).
+  final IgnoredModsStore? ignoredMods;
+
   /// Test hooks. Production leaves these `null`.
   final InboxController? inbox;
   final FolderPicker? pickFolder;
   final UpdateService? updateService;
+  final WindowsUpdaterService? windowsUpdater;
+  final void Function(int code)? exitApp;
   final int initialIndex;
 
   @override
@@ -56,8 +70,11 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final InboxController _inbox;
   late final bool _ownsInbox;
+  late final IgnoredModsStore _ignoredMods;
+  late final bool _ownsIgnoredMods;
   late final Listenable _merged;
   late final UpdateService _updates;
+  late final WindowsUpdaterService _windowsUpdater;
   late final InboxActions _popupActions;
 
   final GlobalKey<GroupsScreenState> _groupsKey =
@@ -71,6 +88,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   bool _popupClosedExternally = false;
 
   AppUpdate? _availableUpdate;
+  bool _availableUpdateIsWindows = false;
   bool _checkingUpdates = false;
   bool _dismissedUpdate = false;
   bool _disposed = false;
@@ -78,6 +96,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late int _index;
   int _sendNonce = 0;
   String? _sendPresetGroupId;
+  SendModPrefill? _sendPrefill;
   bool _signingOut = false;
 
   /// Windows (and other desktop platforms) get the navigation rail; Android
@@ -95,8 +114,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _inbox = widget.inbox ?? InboxController(widget.cloud);
     _ownsInbox = widget.inbox == null;
+    _ignoredMods = widget.ignoredMods ?? IgnoredModsStore();
+    _ownsIgnoredMods = widget.ignoredMods == null;
+    unawaited(_ignoredMods.load());
     _merged = Listenable.merge(<Listenable>[widget.cloud, _inbox]);
     _updates = widget.updateService ?? UpdateService();
+    _windowsUpdater = widget.windowsUpdater ?? WindowsUpdaterService();
     _popupActions = InboxActions(
       cloud: widget.cloud,
       inbox: _inbox,
@@ -123,6 +146,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final sub = _inboxRealtimeSub;
     if (sub != null) unawaited(sub.cancel());
     if (_ownsInbox) _inbox.dispose();
+    if (_ownsIgnoredMods) _ignoredMods.dispose();
     _popupQueue.clearQueue();
     final route = _popupRoute;
     final navigator = _popupNavigator;
@@ -331,7 +355,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return;
       }
       if (_dismissedUpdate) return;
-      setState(() => _availableUpdate = update);
+      setState(() {
+        _availableUpdate = update;
+        _availableUpdateIsWindows = runtime.isWindows;
+      });
       if (userInitiated) _showSnack(update.bannerText);
     } catch (_) {
       // Startup checks fail silently (offline / schema not applied yet).
@@ -351,12 +378,52 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     setState(() {
       _dismissedUpdate = true;
       _availableUpdate = null;
+      _availableUpdateIsWindows = false;
     });
+  }
+
+  Future<bool> _tryOpenExternal(String url) async {
+    try {
+      return await _updates.openExternal(url);
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _showUpdateDialog() async {
     final update = _availableUpdate;
     if (update == null) return;
+    if (_availableUpdateIsWindows) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _WindowsUpdateDialog(
+          update: update,
+          updater: _windowsUpdater,
+          onStopTunnels: () async {
+            try {
+              await LanTunnelService.stopAllActive();
+            } catch (_) {
+              // Best effort; exit is imminent.
+            }
+          },
+          onExit: (code) => (widget.exitApp ?? exit)(code),
+          onOpenDownloadPage: () async {
+            final opened = await _tryOpenExternal(update.downloadUrl);
+            if (mounted && !opened) {
+              _showSnack(
+                'Could not open the download link. Check your browser and try '
+                'again.',
+                isError: true,
+              );
+            }
+            return opened;
+          },
+        ),
+      );
+      return;
+    }
+
     final notes = update.notes.isEmpty
         ? 'No release notes were provided.'
         : update.notes;
@@ -412,12 +479,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       },
     );
     if (shouldDownload != true || !mounted) return;
-    var opened = false;
-    try {
-      opened = await _updates.openExternal(update.downloadUrl);
-    } catch (_) {
-      opened = false;
-    }
+    final opened = await _tryOpenExternal(update.downloadUrl);
     if (!mounted) return;
     if (!opened) {
       _showSnack(
@@ -492,9 +554,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
     setState(() {
       _index = index;
-      if (index == 3 && _sendPresetGroupId != null) {
+      if (index == 3 && (_sendPresetGroupId != null || _sendPrefill != null)) {
         // Opened from the rail directly: show the normal form again.
         _sendPresetGroupId = null;
+        _sendPrefill = null;
         _sendNonce++;
       }
     });
@@ -508,7 +571,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openSendMod(String groupId) async {
+  Future<void> _openSendMod(String groupId, {SendModPrefill? prefill}) async {
     if (_isDesktop) {
       // Leave the pushed group detail screen and open the Send Mod tab with
       // this group pre-selected.
@@ -516,6 +579,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _sendPresetGroupId = groupId;
+        _sendPrefill = prefill;
         _sendNonce++;
         _index = 3;
       });
@@ -526,6 +590,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       cloud: widget.cloud,
       profiles: widget.profiles,
       initialGroupId: groupId,
+      prefill: prefill,
     );
   }
 
@@ -567,6 +632,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           GroupsScreen(
             key: _groupsKey,
             cloud: widget.cloud,
+            profiles: widget.profiles,
+            ignoredMods: _ignoredMods,
             onSendMod: _openSendMod,
           ),
           if (_isDesktop)
@@ -575,6 +642,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               cloud: widget.cloud,
               profiles: widget.profiles,
               initialGroupId: _sendPresetGroupId,
+              prefill: _sendPrefill,
             ),
         ];
 
@@ -800,6 +868,231 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ],
         );
       },
+    );
+  }
+}
+
+enum _UpdateDialogPhase { idle, working, failed }
+
+/// Windows update dialog with in-place download progress, extraction and
+/// restart. Calls [onExit] only after the detached PowerShell updater script
+/// was launched and active bore tunnels were stopped.
+class _WindowsUpdateDialog extends StatefulWidget {
+  const _WindowsUpdateDialog({
+    required this.update,
+    required this.updater,
+    required this.onStopTunnels,
+    required this.onExit,
+    required this.onOpenDownloadPage,
+  });
+
+  final AppUpdate update;
+  final WindowsUpdaterService updater;
+  final Future<void> Function() onStopTunnels;
+  final void Function(int code) onExit;
+  final Future<bool> Function() onOpenDownloadPage;
+
+  @override
+  State<_WindowsUpdateDialog> createState() => _WindowsUpdateDialogState();
+}
+
+class _WindowsUpdateDialogState extends State<_WindowsUpdateDialog> {
+  _UpdateDialogPhase _phase = _UpdateDialogPhase.idle;
+  bool _openingFallback = false;
+  WindowsUpdateStage _stage = WindowsUpdateStage.downloading;
+  double _progress = 0;
+  String _statusText = '';
+  String? _error;
+
+  bool get _busy => _phase == _UpdateDialogPhase.working;
+
+  Future<void> _startUpdate() async {
+    if (_busy) return;
+    setState(() {
+      _phase = _UpdateDialogPhase.working;
+      _error = null;
+      _stage = WindowsUpdateStage.downloading;
+      _progress = 0;
+      _statusText = const WindowsUpdateProgress(
+        WindowsUpdateStage.downloading,
+      ).statusText;
+    });
+    try {
+      await widget.updater.prepareAndLaunch(
+        downloadUrl: widget.update.downloadUrl,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() {
+            _stage = progress.stage;
+            _progress = progress.fraction.clamp(0.0, 1.0);
+            _statusText = progress.statusText;
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _stage = WindowsUpdateStage.restarting;
+        _statusText = const WindowsUpdateProgress(
+          WindowsUpdateStage.restarting,
+        ).statusText;
+      });
+      // Kill any local bore.exe and clean up a hosted LAN session first.
+      await widget.onStopTunnels();
+      if (!mounted) return;
+      widget.onExit(0);
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is WindowsUpdaterException
+          ? error.message
+          : 'Update failed: $error';
+      setState(() {
+        _phase = _UpdateDialogPhase.failed;
+        _error = message;
+      });
+    }
+  }
+
+  Future<void> _openDownloadPage() async {
+    if (_openingFallback) return;
+    setState(() => _openingFallback = true);
+    final opened = await widget.onOpenDownloadPage();
+    if (!mounted) return;
+    setState(() => _openingFallback = false);
+    if (opened) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final notes = widget.update.notes.isEmpty
+        ? 'No release notes were provided.'
+        : widget.update.notes;
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        key: const ValueKey('update-dialog'),
+        icon: Icon(Icons.system_update_alt, color: colors.primary),
+        title: Text('Update Available: v${widget.update.latestVersion}'),
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'A newer version of ModSync is available.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  notes,
+                  key: const ValueKey('update-notes'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    height: 1.4,
+                  ),
+                ),
+                if (_busy) ...[
+                  const SizedBox(height: 16),
+                  LinearProgressIndicator(
+                    value: _stage == WindowsUpdateStage.downloading
+                        ? _progress
+                        : null,
+                    minHeight: 5,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _statusText,
+                    key: const ValueKey('update-progress-text'),
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'ModSync will close, replace its files (keeping bore.exe '
+                    'and your other files) and restart automatically.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.35,
+                    ),
+                  ),
+                ] else if (_phase == _UpdateDialogPhase.idle) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    'Update Now downloads the Windows zip, extracts it in the '
+                    'background and restarts ModSync automatically. bore.exe '
+                    'and unrelated files stay untouched.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+                if (_error != null) ...[
+                  const SizedBox(height: 14),
+                  InlineMessage(
+                    message: _error!,
+                    isError: true,
+                    icon: Icons.error_outline,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Open the download page to install the zip manually, or '
+                    'close and reopen this dialog to try the automatic update '
+                    'again.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('update-later'),
+            onPressed: _busy ? null : () => Navigator.of(context).pop(),
+            child: const Text('Later'),
+          ),
+          if (_phase == _UpdateDialogPhase.failed)
+            FilledButton.icon(
+              key: const ValueKey('update-open-download'),
+              onPressed: _openingFallback ? null : _openDownloadPage,
+              icon: const Icon(Icons.open_in_new, size: 18),
+              label: const Text('Open Download Page'),
+            )
+          else if (_phase == _UpdateDialogPhase.idle)
+            FilledButton.icon(
+              key: const ValueKey('update-now'),
+              onPressed: _startUpdate,
+              icon: const Icon(Icons.system_update_alt, size: 18),
+              label: const Text('Update Now'),
+            )
+          else
+            FilledButton.icon(
+              key: const ValueKey('update-now'),
+              onPressed: null,
+              icon: const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              label: Text(
+                _stage == WindowsUpdateStage.restarting
+                    ? 'Restarting...'
+                    : 'Updating...',
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../models/send_mod_prefill.dart';
 import '../services/cloud_service.dart';
 import '../services/profile_store.dart';
 import 'send_mod_form.dart';
@@ -12,6 +13,7 @@ Future<bool?> showSendModDialog(
   required CloudService cloud,
   ProfileStore? profiles,
   String? initialGroupId,
+  SendModPrefill? prefill,
 }) {
   return showDialog<bool>(
     context: context,
@@ -53,6 +55,7 @@ Future<bool?> showSendModDialog(
                     cloud: cloud,
                     profiles: profiles,
                     initialGroupId: initialGroupId,
+                    prefill: prefill,
                     onSent: (_) => Navigator.of(dialogContext).pop(true),
                   ),
                 ),

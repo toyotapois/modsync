@@ -1,8 +1,20 @@
-/// Pure helpers for LAN address parsing and validation.
+/// Pure helpers for LAN address parsing, validation and required-mod
+/// sanitization/comparison.
 library;
+
+import '../services/folder_service.dart';
 
 /// Maximum length of the optional LAN session note.
 const int lanNoteMaxLength = 80;
+
+/// Maximum length of the optional `mc_version` / `loader` session metadata.
+const int lanMetaMaxLength = 32;
+
+/// Maximum number of required mods stored on a LAN session.
+const int lanRequiredModsMaxCount = 200;
+
+/// Maximum length of one sanitized required-mod file name.
+const int lanRequiredModsMaxNameLength = 120;
 
 final RegExp _ansiEscape = RegExp(
   // CSI sequences (colors, cursor movement...), OSC sequences and simple
@@ -149,4 +161,141 @@ String? normalizeLanNote(String? raw) {
   final text = raw?.trim();
   if (text == null || text.isEmpty) return null;
   return text;
+}
+
+/// Normalizes optional session metadata (`mc_version` / `loader`): trims,
+/// returns `null` when blank and caps the value at [lanMetaMaxLength] chars.
+String? normalizeLanMeta(String? raw) {
+  final text = raw?.trim();
+  if (text == null || text.isEmpty) return null;
+  if (text.length <= lanMetaMaxLength) return text;
+  return text.substring(0, lanMetaMaxLength).trim();
+}
+
+/// Sanitizes required-mod file names:
+/// - keeps only the basename (strips `/` and `\` paths),
+/// - trims whitespace and ignores empty entries,
+/// - strips a trailing `.disabled`,
+/// - truncates names to [lanRequiredModsMaxNameLength] characters,
+/// - deduplicates case-insensitively (first spelling wins),
+/// - caps the result at [lanRequiredModsMaxCount] entries.
+List<String> sanitizeRequiredMods(Iterable<String> rawMods) {
+  final result = <String>[];
+  final seen = <String>{};
+  for (final raw in rawMods) {
+    var name = raw.replaceAll('\\', '/');
+    final slash = name.lastIndexOf('/');
+    if (slash >= 0) name = name.substring(slash + 1);
+    name = name.trim();
+    if (name.toLowerCase().endsWith('.disabled')) {
+      name = name.substring(0, name.length - '.disabled'.length).trim();
+    }
+    if (name.isEmpty) continue;
+    if (name.length > lanRequiredModsMaxNameLength) {
+      name = name.substring(0, lanRequiredModsMaxNameLength);
+    }
+    final key = name.toLowerCase();
+    if (!seen.add(key)) continue;
+    result.add(name);
+    if (result.length >= lanRequiredModsMaxCount) break;
+  }
+  return result;
+}
+
+/// Result of comparing a session's required mods with a local mods folder.
+class RequiredModsComparison {
+  const RequiredModsComparison({
+    required this.matched,
+    required this.disabled,
+    required this.missing,
+    this.extras = const <String>[],
+    this.ignoredExtras = const <String>[],
+  });
+
+  /// Required mods present as enabled `.jar` files locally.
+  final List<String> matched;
+
+  /// Required mods present only as `.jar.disabled` locally.
+  final List<String> disabled;
+
+  /// Required mods not present locally at all.
+  final List<String> missing;
+
+  /// Enabled local mods that are not required and not Client-side ignored.
+  final List<String> extras;
+
+  /// Enabled local mods that are not required but are marked Client-side
+  /// ignored on this device.
+  final List<String> ignoredExtras;
+
+  /// True when every required mod is present and enabled.
+  bool get isReady => missing.isEmpty && disabled.isEmpty;
+
+  /// Total number of required mods compared.
+  int get total => matched.length + disabled.length + missing.length;
+
+  /// Names to copy/share for the host: missing first, then disabled.
+  List<String> get missingOrDisabled => <String>[...missing, ...disabled];
+}
+
+/// Compares [requiredMods] against [localMods] case-insensitively.
+///
+/// A local enabled `.jar` counts as matched even if a stale `.jar.disabled`
+/// copy also exists; a required mod that is only present as `.jar.disabled`
+/// is reported under `disabled`; anything else is `missing`.
+///
+/// Enabled local mods that are not required are split into [extras] and
+/// [ignoredExtras]: any name present in [ignoredMods] (case-insensitive,
+/// sanitized like required names) goes to `ignoredExtras` and is hidden from
+/// future extras warnings.
+RequiredModsComparison compareRequiredMods(
+  Iterable<String> requiredMods,
+  Iterable<ModFile> localMods, {
+  Set<String> ignoredMods = const <String>{},
+}) {
+  final required = sanitizeRequiredMods(requiredMods);
+  final requiredKeys = required.map((name) => name.toLowerCase()).toSet();
+  final ignoredKeys = sanitizeRequiredMods(
+    ignoredMods,
+  ).map((name) => name.toLowerCase()).toSet();
+  final enabled = <String>{};
+  final disabled = <String>{};
+  final extras = <String>[];
+  final ignoredExtras = <String>[];
+  final seenExtras = <String>{};
+  for (final mod in localMods) {
+    final lower = mod.name.toLowerCase();
+    if (mod.isEnabled) {
+      enabled.add(lower);
+      if (!requiredKeys.contains(lower) && seenExtras.add(lower)) {
+        if (ignoredKeys.contains(lower)) {
+          ignoredExtras.add(mod.name);
+        } else {
+          extras.add(mod.name);
+        }
+      }
+    } else if (lower.endsWith('.disabled')) {
+      disabled.add(lower.substring(0, lower.length - '.disabled'.length));
+    }
+  }
+  final matched = <String>[];
+  final disabledList = <String>[];
+  final missing = <String>[];
+  for (final name in required) {
+    final key = name.toLowerCase();
+    if (enabled.contains(key)) {
+      matched.add(name);
+    } else if (disabled.contains(key)) {
+      disabledList.add(name);
+    } else {
+      missing.add(name);
+    }
+  }
+  return RequiredModsComparison(
+    matched: List<String>.unmodifiable(matched),
+    disabled: List<String>.unmodifiable(disabledList),
+    missing: List<String>.unmodifiable(missing),
+    extras: List<String>.unmodifiable(extras),
+    ignoredExtras: List<String>.unmodifiable(ignoredExtras),
+  );
 }
