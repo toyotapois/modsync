@@ -302,8 +302,8 @@ class LanTunnelService {
     }
     buffer.write(
       'Check your internet connection or firewall, pick a custom relay, or use '
-      'Or share address manually: playit.gg and ZeroTier work on all Minecraft '
-      'Java versions (including 1.12.2 / 1.16.4); e4mc works on newer versions.',
+      'Or share address manually: playit.gg and Tailscale work on all Minecraft '
+      'Java versions (including 1.12.2 / 1.16.4).',
     );
     return buffer.toString();
   }

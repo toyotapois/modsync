@@ -1,39 +1,55 @@
-# ModSync — Phase 8 (v1.4.0)
+# ModSync — Phase 9 (v1.5.0)
 
 A lightweight, cross-platform Flutter app (**Android + Windows, one codebase**)
 for sharing Minecraft mod `.jar` files with friends through Supabase. The UI is
 entirely in English, flat Material 3, with no blurs, custom animations or
 third-party state-management packages.
 
-Phase 8 (v1.4.0+6) makes **Tailscale** the primary, recommended LAN hosting and
+Phase 9 (v1.5.0+7) makes **ZeroTier** the primary, recommended LAN hosting and
 joining workflow on Android and Windows for **all Minecraft Java versions**:
 
-- **Tailscale-first Host LAN dialog** — auto-detects a local `100.64.0.0/10`
-  Tailscale IP (`NetworkInterface.list`, IPv4, no loopback), shows a
-  **Tailscale Connected** badge with the IP (or **Tailscale Not Detected** with
-  a concise note that Tailscale is free with no credit card, works on Wi-Fi and
-  4G, and supports all Minecraft Java versions including `1.12.2` / `1.16.4`),
-  provides a one-tap **Install Tailscale** prompt and keeps an editable
-  **Tailscale IP** field, **Minecraft LAN Port** (`1..65535`, hint `54321`),
-  live `100.x.y.z:54321` preview, **Share LAN Session** and a 3-step guide.
-- **Device-aware Tailscale install prompt** — detects Android
-  (`Android (Google Play)` → **Open Google Play**, Play Store URL) or Windows
-  (`Windows (PC)` → **Open Download Page**, official Windows URL) and opens the
-  matching URL through `url_launcher` in `LaunchMode.externalApplication`
-  (other platforms use the general download page). The same dialog is available
-  from **Need Tailscale?** on the active LAN session card.
-- **Collapsed Alternative Methods** — the existing pure-Dart `bore` relay
+- **ZeroTier-first Host LAN dialog** — auto-detects a local ZeroTier IPv4
+  address (`NetworkInterface.list`, IPv4, no loopback, interface name matching
+  `/zerotier|zt/i`), shows a **ZeroTier Connected** badge with the IP (or
+  **ZeroTier Not Detected** with a concise note that ZeroTier is free with no
+  credit card, works on Wi-Fi & 4G, supports all Minecraft Java versions
+  (`1.12.2`, `1.16.4`, ...), and supports Layer 2 LAN discovery), and provides
+  a prominent **Install ZeroTier** button.
+- **Device-aware ZeroTier install prompt** — Android opens the Google Play
+  listing (`Android (Google Play)` → **Open Google Play**), Windows opens the
+  official ZeroTier download page (`Windows (PC)` → **Open Download Page**),
+  with Cancel / **Download Now** confirmation and a URL fallback snackbar on
+  launch failure. The same dialog is available from **Need ZeroTier?**.
+- **Editable, persisted LAN inputs** — **ZeroTier IP** (auto-filled, editable),
+  **Minecraft LAN Port** (`1..65535`, restored from the last used value), and
+  an optional 16-character hex **ZeroTier Network ID** (restored locally and
+  shared with the group session in the existing `note` field using a `ZT:` marker
+  so no schema migration is required). A live `ip:port` preview and **Test Port**
+  button check whether something is listening on `127.0.0.1:<port>` with a
+  short TCP connect timeout.
+- **Compact firewall help** — a collapsible **Connection timed out? / Firewall
+  help** row explains allowing `javaw.exe` (Private & Public) via `firewall.cpl`
+  and, on Windows, offers one-tap **Copy PowerShell Fix** for
+  `Get-NetConnectionProfile | Where-Object {$_.InterfaceAlias -like "*ZeroTier*"} | Set-NetConnectionProfile -NetworkCategory Private`.
+- **Known optional / client-side mod hints** — common client-side mod filenames
+  (`AppleSkin`, `JEI`, `Jade`/`Waila`/`Hwyla`, `Mouse Tweaks`, `FullBright`,
+  `OptiFine`, `Iris`, `Sodium`, `Rubidium`, `Embeddium`, `EntityCulling`,
+  `FerriteCore`, `JourneyMap`, `Xaero`) get a subtle **Optional / Client** badge
+  in Required Mods/extras, and a one-tap **Ignore Optional** action saves them
+  into the existing `IgnoredModsStore`.
+- **Alternative Methods stay available** — the pure-Dart `bore` relay
   status/probe, custom relay override, **Start Tunnel**, and manual
-  `playit.gg` / `e4mc` / `ZeroTier` address sharing stay available under
+  `playit.gg` / `Tailscale` / custom `host:port` sharing remain collapsed under
   **Alternative Methods (playit.gg / Custom bore relay)**.
-- **Tailscale badge on shared sessions** — an active LAN session whose address
-  host is a `100.64.0.0/10` Tailscale IP shows a small **Tailscale** badge
-  alongside **Copy IP**, Required Mods comparison and all other LAN actions.
-- **Batch Windows updater** — the self-updater now writes and launches a plain
-  `apply_update.cmd` via `cmd.exe /c` (no `apply_update.ps1` / PowerShell
-  `-ExecutionPolicy Bypass` script), with bounded process-exit polling, `xcopy`
-  retries, timestamped `update.log`, and `/D` relaunch, reducing antivirus
-  false positives.
+- **Batch Windows updater (kept from Phase 8)** — writes and launches a plain
+  `apply_update.cmd` via `cmd.exe /c` (no PowerShell script), with bounded
+  process-exit polling, `xcopy` retries, timestamped `update.log`, and `/D`
+  relaunch.
+
+Phase 8 (v1.4.0+6) introduced the device-aware install prompt, the
+collapsed Alternative Methods section, the Tailscale badge/help flow (now
+replaced by ZeroTier), and the batch `apply_update.cmd` Windows updater kept
+above.
 
 Phase 7 (v1.3.1+5) made built-in `bore` LAN hosting resilient when
 `bore.pub:7835` is unavailable:
@@ -58,10 +74,10 @@ Phase 7 (v1.3.1+5) made built-in `bore` LAN hosting resilient when
   isReachable, latencyMs, error)`;
 - **clearer fallback guidance for older Minecraft Java versions** — when every
   relay fails or the relay status is offline, the UI and tunnel error point to a
-  custom relay or **Or share address manually**: `playit.gg` and `ZeroTier`
+  custom relay or **Or share address manually**: `playit.gg` and `Tailscale`
   work on all Minecraft Java versions (including `1.12.2` / `1.16.4`), while
-  `e4mc` covers newer versions, and manual address sharing is never blocked by
-  relay status.
+  ZeroTier remains the primary workflow and manual address sharing is never
+  blocked by relay status.
 
 Phase 6 delivered the **pure Dart `bore` TCP tunnel client** (`lib/services/bore_client.dart`)
 that hosts natively on **BOTH Android and Windows** — no `bore.exe`, no native
@@ -85,14 +101,15 @@ shows `@<name> needs N mods to join LAN: a.jar, b.jar` with **Send Missing
 Mods** opening the existing Batch Send form prefilled with matching jars from
 the host's profile and targeting the requester (no extra database table).
 
-The LAN Session card stays in Group Detail: hosts use **Tailscale** as the
-primary workflow (auto-detected IP + port → **Share LAN Session**) on Android
-or Windows, or expand **Alternative Methods (playit.gg / Custom bore relay)**
-to start the built-in `bore` tunnel through the resolved relay list or share a
-manual `playit.gg` / `e4mc` / ZeroTier address (`host:port`). Everyone in the
-group sees the live `host:port` address instantly through Supabase Realtime,
-with **Copy IP**, a **Tailscale** badge for `100.64.0.0/10` addresses,
-**Need Tailscale?** help, and host/owner-only **Stop Hosting**.
+The LAN Session card stays in Group Detail: hosts use **ZeroTier** as the
+primary workflow (auto-detected IP + port + optional Network ID → **Share LAN
+Session**) on Android or Windows, or expand **Alternative Methods (playit.gg /
+Custom bore relay)** to start the built-in `bore` tunnel through the resolved
+relay list or share a manual `playit.gg` / `Tailscale` / custom address
+(`host:port`). Everyone in the group sees the live `host:port` address
+instantly through Supabase Realtime, with prominent **Copy IP**, a **ZeroTier**
+badge, **Copy Network ID** when one was shared, **Need ZeroTier?** help, and
+host/owner-only **Stop Hosting**.
 `public.lan_sessions` keeps its existing member/host/owner RLS policies,
 `replica identity full` and Realtime publication.
 
@@ -133,7 +150,7 @@ Actions workflow that builds all three release artifacts.
 | **Delete Group** | Only the owner (`created_by == current user`) sees **Delete Group**. A confirmation explains that the group and its memberships are permanently deleted, and that shared mod history stays in the database but is no longer linked to any group (`on delete set null`). On confirm the group is deleted (memberships cascade), Realtime is detached first, the app pops back to Groups, refreshes and shows `Deleted group "<name>".`. |
 | **Send Mod** | `.jar` only, non-empty, max **50 MB per file** (checked when picking and again before upload; oversized files show a friendly snackbar + inline message and are never uploaded). Pick **multiple `.jar` files** at once (Android `pickFiles`, desktop multi-select, multi-file drag-and-drop) **or use a whole local Profile** (adds every enabled `.jar`, skips `.jar.disabled`, prefills loader + MC version). Files upload **sequentially** with `Uploading 2/5...` progress and disabled controls; failed files stay selected for retry and successful ones are removed. Manual **Loader**, **Minecraft version**, and recipient: a **Group** (every other member receives each mod; never the sender) or a single **username**. Each file uploads to `mods/<transfer_id>/<file_name>` with its own `mod_transfers` + `pending` `mod_recipients` rows (the same rows as a single send). Windows: drag-and-drop screen. Android: dialog, also opened from inside a group. |
 | **History** | AppBar history button opens **Transfer History**: recent sent and received transfers with **Accepted** / **Rejected** / **Pending** badges, sender/recipient (`Sent to @carol · Group` / `Received from @bob`), file name, size, date, loader and MC version. **Clear Old History** (with confirmation) removes only completed records older than 7 days for the current user: own answered `mod_recipients` rows (RLS-protected) and old sent transfers with no pending recipients (Storage object removed first). Pending transfers and anything newer stay. |
-| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with a primary **Tailscale** section at the top (auto-detects the local Tailscale IP on open with **Refresh IP**, **Tailscale Connected** badge + IP or **Tailscale Not Detected** badge with a free/no-credit-card, Wi-Fi & 4G, all-Java-versions hint, **Install Tailscale** button opening a device-aware Android/Windows confirmation, editable **Tailscale IP**, **Minecraft LAN Port** 1..65535, live `100.x.y.z:54321` preview, **Share LAN Session**, and a 3-step guide), optional note (max 80 chars), and optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips). A collapsed **Alternative Methods (playit.gg / Custom bore relay)** section keeps the **Relay Server** status/probe/custom override, **Start Tunnel** using the pure-Dart `bore` client with automatic fallback, Android `POST_NOTIFICATIONS` + foreground service battery note, and manual `playit.gg` / `e4mc` / ZeroTier address sharing; `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4. **Active session:** live `host:port` in selectable monospace text, a **Tailscale** badge when the host is `100.64.0.0/10`, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), **Need Tailscale?** device-aware install prompt, and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
+| **LAN Session Sharing** | Top card of Group Detail. **No active session:** **Host LAN** opens a scrollable dialog with a primary **ZeroTier** section at the top (auto-detects the local ZeroTier IP on open with **Refresh IP**, **ZeroTier Connected** badge + IP or **ZeroTier Not Detected** badge with a free/no-credit-card, Wi-Fi & 4G, all-Java-versions, Layer 2 LAN discovery hint, **Install ZeroTier** button opening a device-aware Android/Windows confirmation, editable **ZeroTier IP**, optional 16-char hex **ZeroTier Network ID** (restored locally and shared with the group), **Minecraft LAN Port** 1..65535 (restores last-used port), live `ip:port` preview, **Test Port** badge, **Share LAN Session**, compact **Connection timed out? / Firewall help** with one-tap **Copy PowerShell Fix** on Windows, and a 3-step guide), optional note (max 80 chars), and optional **Required Mods** section (load enabled `.jar`s from a local profile, Select All / Clear, compact toggle chips). A collapsed **Alternative Methods (playit.gg / Custom bore relay)** section keeps the **Relay Server** status/probe/custom override, **Start Tunnel** using the pure-Dart `bore` client with automatic fallback, Android `POST_NOTIFICATIONS` + foreground service battery note, and manual `playit.gg` / `Tailscale` / custom address sharing; `playit.gg` and Tailscale work on all Minecraft Java versions including 1.12.2 / 1.16.4. **Active session:** live `host:port` in selectable monospace text, a **ZeroTier** badge, shared **Network ID** with one-tap **Copy Network ID**, `Hosted by @username`, optional note, `loader` / `Minecraft <version>` badges, prominent **Copy IP** (clipboard + snackbar), **Need ZeroTier?** device-aware install prompt, and **Stop Hosting** for the session host or group owner. If **Required Mods** are set, an expandable section shows the host's required mods, a local profile picker (defaulting to matching `mcVersion` + `loader`, else the first profile), a **Ready** badge (green) or **Missing X / Disabled Y** badge (red/amber) with per-mod badges, subtle **Optional / Client** labels for known client-side mods, **Ignore Optional** (saves matching optional mods to the ignored store in one tap), **Enable Disabled (N)** (renames matching `.jar.disabled` back to `.jar` via `FolderService` and refreshes), **Copy Missing** (missing + disabled names copied to the clipboard), **Request Missing** (sends `lan_mod_request` to the host over Realtime), and an **Extras (M)** list of optional non-required enabled mods with checkboxes + **Disable Selected** and per-mod **Ignore always (Client-side)** (persisted locally, hidden from future warnings, manageable/unignorable in a dialog). The host's active card shows `@<name> needs N mods to join LAN: …` with **Send Missing Mods** opening Batch Send prefilled with the matching jars from the host profile and the requester as username recipient. Realtime insert/update/delete events update or remove the card instantly for every member. Unexpected tunnel disconnects stop the foreground service, clear the local session, best-effort delete the host's `lan_sessions` row and show a snackbar. Works for **Minecraft Java Edition (TCP)** only; manual fallback is the only way to share UDP/other tunnels. |
 
 > **Backend:** apply `supabase/schema.sql` in the Supabase SQL Editor. It is
 > **non-destructive and idempotent**: the drop-table block at the top stays
@@ -160,6 +177,7 @@ lib/
     cloud_service.dart       # Auth / tables / Storage / Realtime / history / LAN sessions / mod requests / app_config + bore_relays
     bore_client.dart         # Pure Dart bore protocol client + probeRelay (TCP control + raw proxy piping, no bore.exe)
     bore_relay_store.dart    # Local custom relay persistence (modsync.custom_bore_relay)
+    lan_defaults_store.dart  # Local last-used LAN port + ZeroTier Network ID persistence
     android_tunnel_foreground_service.dart # MethodChannel("modsync/tunnel_service") Dart wrapper
     lan_tunnel_service.dart  # Hosts pure-Dart tunnels on Android + Windows with relay fallback, activeRelay, FGS hook, static stopAllActive
     inbox_controller.dart    # Shared Inbox list + pending badge count (+ Realtime debounce refresh)
@@ -174,7 +192,8 @@ lib/
     ids.dart                 # UUID v4, invite code generation/normalization/validation
     lan_address.dart         # parseBoreAddress, validateLanPort, validateManualLanAddress, Required Mods sanitize/compare
     bore_relay.dart          # BoreRelay model, parseBoreRelay/list, validateBoreRelay, resolveBoreRelays, defaultBoreRelay
-    tailscale_helper.dart    # Tailscale URLs, device-aware TailscaleTarget, isTailscaleIp, local IP detection, buildLanAddress
+    zerotier_helper.dart     # ZeroTier URLs/targets, Network ID/IP validation, interface detection, port test, note marker, buildLanAddress
+    optional_mods_helper.dart # Known client-side / optional mod filename hints
   screens/
     auth_screen.dart         # Sign In / Sign Up (invite code only on Sign Up)
     home_shell.dart          # Header (history, updates, sign out), nav, update banner, popup host
@@ -209,7 +228,8 @@ test/
   app_update_test.dart       # Semver, ABI URL selection, resolveAppUpdate, popup queue
   bore_client_test.dart      # Pure-Dart bore client + relay probe/fallback against local mock sockets (framing, piping, stop)
   lan_session_test.dart      # Validators, LanSession model, Required Mods sanitize/compare + extras, ignored store, relay parsing/store, LanTunnelService
-  tailscale_helper_test.dart # Tailscale IP range boundaries, buildLanAddress, download targets + host helpers
+  zerotier_helper_test.dart  # ZeroTier targets, Network ID/IP validation, buildLanAddress, note encoding + interface helpers
+  optional_mods_helper_test.dart # Client-side/optional mod matching vs unrelated gameplay mods
   windows_updater_service_test.dart # Windows self-updater root/batch script/guard/pipeline + LAN exit hooks
   release_signing_test.dart  # Gradle signing/env fallback, .gitignore, CI JDK 21 + secrets, SQL + Android FGS
 .github/
@@ -227,9 +247,9 @@ android/, windows/           # Platform runners (app title/branding: ModSync; Ko
 | [`file_selector`](https://pub.dev/packages/file_selector) | `^1.1.0` | Native Windows directory picker and `.jar` file picker. |
 | [`shared_preferences`](https://pub.dev/packages/shared_preferences) | `^2.5.6` | Local profiles JSON list. |
 | [`path`](https://pub.dev/packages/path) | `^1.9.1` | Cross-platform path helpers. |
-| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.4.0+6`) for the update checker. |
+| [`package_info_plus`](https://pub.dev/packages/package_info_plus) | `^10.2.2` | Reads the installed app version (`1.5.0+7`) for the update checker. |
 | [`device_info_plus`](https://pub.dev/packages/device_info_plus) | `^13.3.0` | Reads `supportedAbis` on Android to pick arm64 vs armv7 download URL. |
-| [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL and the device-aware Tailscale download URL with `LaunchMode.externalApplication`. |
+| [`url_launcher`](https://pub.dev/packages/url_launcher) | `^6.3.3` | Opens the matched release download URL and the device-aware ZeroTier download URL with `LaunchMode.externalApplication`. |
 | [`material_ui`](https://pub.dev/packages/material_ui) | `^1.1.0` | Official Material 3 widgets/theme package; Flutter 3.47+ deprecated `package:flutter/material.dart` in favour of `package:material_ui/material_ui.dart`. |
 | `flutter_launcher_icons` (dev) | `^0.14.4` | Build-time only: generates Android mipmaps/adaptive icons + Windows `.ico`. |
 
@@ -246,12 +266,14 @@ registered directly in `MainActivity.kt` through the existing Flutter embedding
 (`MethodChannel("modsync/tunnel_service")`), so there is no new dependency. The
 pure Dart tunnel forwards **Minecraft Java Edition TCP** connections only;
 relay fallback uses only `dart:io` sockets, `shared_preferences` and the
-existing Supabase client. Tailscale support likewise adds no packages or VPN
-code: the app only detects a local `100.64.0.0/10` IP via `dart:io` and opens
-the official Tailscale download page with the existing `url_launcher`. Manual
-`playit.gg` / `e4mc` / ZeroTier and the `bore` tunnel remain available under
-**Alternative Methods** on every platform (`playit.gg` and ZeroTier work on
-older Minecraft Java versions too, including 1.12.2 / 1.16.4).
+existing Supabase client. ZeroTier support likewise adds no packages or VPN
+code: the app only detects a local ZeroTier IPv4 address via `dart:io`, tests a
+local LAN port with a short TCP connect, and opens the official ZeroTier
+download page / Google Play listing with the existing `url_launcher`. Manual
+`playit.gg` / `Tailscale` / custom address and the `bore` tunnel remain
+available under **Alternative Methods** on every platform (`playit.gg` and
+Tailscale work on older Minecraft Java versions too, including 1.12.2 /
+1.16.4). Optional client-side mod hints use only a small pure-Dart keyword list.
 
 ## App icon (build-time pipeline)
 
@@ -326,8 +348,9 @@ The client credentials live in `lib/config.dart`: the project URL
      (idempotent; duplicate-object errors are swallowed). The client
      subscribes with a `group_id = <group>` filter and handles INSERT, UPDATE
      (including `is_active = false`) and DELETE events.
-   - Seeds `latest_version = 1.4.0` and Phase 8 update notes for fresh
-     databases only.
+   - Seeds `latest_version = 1.5.0` and Phase 9 update notes for fresh
+     databases only. (Network IDs are shared inside the existing `note` column
+     using a `ZT:<16-hex>` marker, so no schema migration is required.)
    - **Phase 7 (v1.3.1) optional `bore_relays` seed:** adds
      `('bore_relays', 'bore.pub:7835')` with `on conflict (key) do nothing`.
      The value is a comma- or newline-separated list of `host:port` relays
@@ -365,7 +388,7 @@ The client credentials live in `lib/config.dart`: the project URL
      limit** (the bucket upsert re-applies `file_size_limit = 52428800` = 50 MB
      on every run; Dashboard → Storage → mods → Settings also works).
    - Seeds `latest_version = 1.1.0` and Phase 4 notes with `on conflict (key) do
-     nothing` (keeps existing values; the Phase 5/7/8 seed above sets `1.4.0`
+     nothing` (keeps existing values; the Phase 5/7/9 seed above sets `1.5.0`
      on a fresh database).
 4. **Phase 3 additions still included** (also safe to re-run):
    - Seeds `app_config` keys (only if missing):
@@ -415,19 +438,19 @@ The client credentials live in `lib/config.dart`: the project URL
    `update storage.buckets set file_size_limit = 52428800 where id = 'mods';`.
    The app also rejects files over `AppConfig.maxModFileBytes` (50 MB) before
    uploading.
-8. **Publishing an update:** push a `v1.4.0` tag (the release workflow builds
+8. **Publishing an update:** push a `v1.5.0` tag (the release workflow builds
    the 3 artifacts and publishes them), then in SQL:
    ```sql
    insert into public.app_config (key, value) values
-     ('latest_version', '1.4.0'),
-     ('update_notes', 'Phase 8: Tailscale is now the primary LAN hosting method across Android and Windows (Wi-Fi and 4G, all Minecraft Java versions), with bore relay/custom relay and manual playit.gg / ZeroTier methods under Alternative Methods, plus the new apply_update.cmd Windows updater.'),
+     ('latest_version', '1.5.0'),
+     ('update_notes', 'Phase 9: ZeroTier is now the primary LAN hosting method across Android and Windows (Wi-Fi and 4G, all Minecraft Java versions), with optional Network ID sharing/persistence, local port test + Windows firewall helper, optional client-side mod hints with one-tap Ignore Optional, and bore relay/custom relay and manual playit.gg / Tailscale fallbacks under Alternative Methods.'),
      ('update_url_android_arm64', 'https://github.com/<you>/<repo>/releases/latest/download/app-arm64-v8a-release.apk'),
      ('update_url_android_armv7', 'https://github.com/<you>/<repo>/releases/latest/download/app-armeabi-v7a-release.apk'),
      ('update_url_windows', 'https://github.com/<you>/<repo>/releases/latest/download/modsync-windows-x64.zip')
    on conflict (key) do update set value = excluded.value;
    ```
-   Users on older builds see `Update Available: v1.4.0` on next launch. Bump
-   `version:` in `pubspec.yaml` too.
+   Users on older builds see `Update Available: v1.5.0` on next launch. Bump
+   `version:` in `pubspec.yaml` too (`1.5.0+7`).
 9. **Email provider:** synthetic addresses look like `name@modsync.local` and
    cannot receive mail, so **Confirm email** must be off. Keep Email enabled.
 10. **Probe user:** a throwaway auth user (`modsync_probe_a1@modsync.local`,
@@ -685,7 +708,7 @@ The client credentials live in `lib/config.dart`: the project URL
   connection (Android may drop the socket in the background and catches up on
   resume). True closed-app push notifications require a future phase adding
   Firebase Cloud Messaging (or another push provider) plus a server-side send
-  trigger/Edge Function; they are intentionally out of scope for v1.4.0.
+  trigger/Edge Function; they are intentionally out of scope for v1.5.0.
 
 ### LAN Session Sharing (pure Dart `bore` + Required Mods)
 
@@ -721,7 +744,7 @@ The client credentials live in `lib/config.dart`: the project URL
     `onUnexpectedDisconnect(reason)` exactly once (distinct from `stop()`).
   - Unreachable relay (offline / firewall / server down / handshake timeout)
     throws a friendly error reminding the user that they can pick a custom
-    relay or paste a manual `playit.gg` / `e4mc` / ZeroTier address instead.
+    relay or paste a manual `playit.gg` / `Tailscale` / custom address instead.
   - IPv6 relay hosts are formatted with brackets (`[::1]:7835`) when building
     the assigned address.
 - **Relay parsing, resolution, store and probe:**
@@ -756,7 +779,7 @@ The client credentials live in `lib/config.dart`: the project URL
     `stop()` during a handshake cancels immediately without trying the next
     relay. When every relay fails, `LanTunnelException` lists the tried
     endpoints and notes that **Or share address manually** with `playit.gg` /
-    `ZeroTier` works on all Minecraft Java versions (including 1.12.2 /
+    `Tailscale` works on all Minecraft Java versions (including 1.12.2 /
     1.16.4).
   - Tracks `activeRelay` for the relay that accepted the tunnel; `stop()` and
     the Android foreground notification use the actual
@@ -814,31 +837,46 @@ The client credentials live in `lib/config.dart`: the project URL
     foreground-service hook returns `false` it becomes a prominent error note,
     and the active card + success snackbar remind the user to exclude ModSync
     from battery optimization.
-- **Tailscale primary workflow (`lib/utils/tailscale_helper.dart`):**
-  - `isTailscaleIp` recognizes only IPv4 `100.64.0.0/10` (`100.64.x.x` through
-    `100.127.255.255`) and `buildLanAddress(host, port)` validates
-    `1..65535` and brackets IPv6.
-  - `detectTailscaleDownloadTarget()` returns `Android (Google Play)` /
+- **ZeroTier primary workflow (`lib/utils/zerotier_helper.dart`):**
+  - `isValidZeroTierNetworkId` accepts 16-character hex IDs;
+    `isValidIpv4` accepts general IPv4 (including private ranges);
+    `buildLanAddress(host, port)` validates `1..65535` and brackets IPv6.
+  - `detectZeroTierDownloadTarget()` returns `Android (Google Play)` /
     `Open Google Play` / Play Store URL on Android, `Windows (PC)` /
     `Open Download Page` / official Windows URL on Windows, and the general
     download page elsewhere.
-  - `detectLocalTailscaleIp()` lists non-loopback IPv4 interfaces and returns
-    the first Tailscale IP (or `null` on error/absence).
+  - `detectLocalZeroTierIp()` lists non-loopback IPv4 interfaces and returns
+    the first address on an interface matching `/zerotier|zt/i` (or `null`).
+    `testLocalLanPort(port)` tests `127.0.0.1:<port>` with a 2-second
+    `Socket.connect` and returns whether something is listening.
   - **Host LAN dialog** auto-runs detection on open with a **Refresh IP** icon
-    button. A detected `100.x.y.z` shows **Tailscale Connected** and prefills
-    the editable **Tailscale IP** field; otherwise **Tailscale Not Detected**
-    shows the free/no-credit-card, Wi-Fi & 4G, all-Java-versions
-    (`1.12.2`, `1.16.4`) hint. **Install Tailscale** opens a confirmation
+    button. A detected address shows **ZeroTier Connected** and prefills the
+    editable **ZeroTier IP** field; otherwise **ZeroTier Not Detected** shows
+    the free/no-credit-card, Wi-Fi & 4G, all-Java-versions (`1.12.2`, `1.16.4`)
+    and Layer 2 LAN discovery hint. **Install ZeroTier** opens a confirmation
     dialog with **Cancel** / **Download Now** and launches the matching URL
     with `url_launcher` (`LaunchMode.externalApplication`); a failed launch
-    shows a snackbar containing the URL. Below are **Minecraft LAN Port**
-    (hint `54321`), a live `host:port` preview, **Share LAN Session** (publishes
-    the Tailscale address through the existing LAN Realtime flow) and the
-    3-step guide: sign in to Tailscale / **Open to LAN** and note the port /
-    enter the port and **Share LAN Session**.
-  - **Active LAN session card:** shows a small **Tailscale** badge when the
-    session address host matches `isTailscaleIp`, and a **Need Tailscale?**
-    button triggers the same device-aware install dialog/launcher.
+    shows a snackbar containing the URL. Below are optional **ZeroTier Network
+    ID** (16-char hex, shared via the existing `note` column with a `ZT:` marker
+    and restored locally), **Minecraft LAN Port** (hint `54321`, restored
+    locally), a live `ip:port` preview, **Test Port** with reachable /
+    not-listening status, **Share LAN Session**, a compact **Connection timed
+    out? / Firewall help** section (allow `javaw.exe` in Windows Firewall via
+    `firewall.cpl`; Windows offers **Copy PowerShell Fix** for setting the
+    ZeroTier adapter to Private), and the 3-step guide: open ZeroTier & join the
+    same Network ID / **Open to LAN** and note the port / enter port, test it,
+    and **Share LAN Session**.
+  - **Active LAN session card:** shows a small **ZeroTier** badge, the shared
+    **Network ID** with one-tap **Copy Network ID** when present, and a **Need
+    ZeroTier?** button that triggers the same device-aware install dialog.
+    Last-used LAN port and Network ID are persisted locally in
+    `LanDefaultsStore` (`modsync.lan_last_port` / `modsync.lan_last_network_id`).
+  - **Optional mod hints:** `lib/utils/optional_mods_helper.dart` matches
+    `appleskin`, `jei`, `jade`, `waila`, `hwyla`, `mousetweaks`, `fullbright`,
+    `optifine`, `iris`, `sodium`, `rubidium`, `embeddium`, `entityculling`,
+    `ferritecore`, `journeymap`, `xaero` (case-insensitive substring) and shows
+    an **Optional / Client** badge with one-tap **Ignore Optional** saving
+    matching missing/disabled optional mods into `IgnoredModsStore`.
 - **Alternative Methods (`group_detail_screen.dart`):** collapsed by default
   under **Alternative Methods (playit.gg / Custom bore relay)**. Contains the
   existing **Relay Server** section (active `host:port` with a **Checking...** /
@@ -847,7 +885,7 @@ The client credentials live in `lib/config.dart`: the project URL
   default**, offline hint), the Android battery/notification note, **Start
   Tunnel** (uses the Minecraft LAN Port above with the pure-Dart `bore` client,
   both Android and Windows), and the **Or share address manually** subsection
-  (`playit.gg` / `e4mc` / `ZeroTier`) which is never blocked by relay status.
+  (`playit.gg` / `Tailscale` / custom IP) which is never blocked by relay status.
   Manual addresses are trimmed, reject empty input/internal spaces/newlines/bad
   ports/hosts and accept domain, IPv4 and bracketed IPv6 `host:port` forms. The
   optional **Required Mods** section has a local profile picker that prefills
@@ -880,12 +918,13 @@ The client credentials live in `lib/config.dart`: the project URL
     `required_mods`; `fetchLanSession` and Realtime payloads parse the new
     columns (missing columns degrade gracefully).
 - **Active LAN Session card:**
-  - Shows the selectable monospace `host:port`, a **Tailscale** badge when the
-    host part is a `100.64.0.0/10` IP, `Hosted by @username` (resolved via
-    `users_profile`, fallback `unknown`), optional note, `loader` /
-    `Minecraft <version>` badges when provided, **Copy IP** (clipboard +
-    `LAN address <addr> copied.` snackbar), **Need Tailscale?** (device-aware
-    install prompt) and host/owner-only **Stop Hosting**.
+  - Shows the selectable monospace `host:port`, a **ZeroTier** badge, shared
+    **Network ID** with **Copy Network ID** when present, `Hosted by @username`
+    (resolved via `users_profile`, fallback `unknown`), optional note (the
+    `ZT:` marker is stripped for display), `loader` / `Minecraft <version>`
+    badges when provided, **Copy IP** (clipboard + `LAN address <addr> copied.`
+    snackbar), **Need ZeroTier?** (device-aware install prompt) and
+    host/owner-only **Stop Hosting**.
   - When `requiredMods` is non-empty, a compact expandable **Required Mods (N)**
     section (initially expanded) shows a **Ready** badge (green, all matched) or
     **Missing X / Disabled Y** badge (red/amber), per-mod badges (matched green
@@ -939,18 +978,20 @@ The client credentials live in `lib/config.dart`: the project URL
   older request, clears requests when the session stops/disconnects, and removes
   one after **Send Missing Mods**. Requests are transient broadcast events, so
   there is no SQL migration or RLS change for this phase.
-- **Tailscale primary method (Android + Windows, all Minecraft Java versions):**
-  1. Install Tailscale (free, no credit card) from the in-app **Install
-     Tailscale** prompt and sign in on each device (same tailnet / Node Sharing
-     with friends).
+- **ZeroTier primary method (Android + Windows, all Minecraft Java versions):**
+  1. Install ZeroTier (free, no credit card) from the in-app **Install
+     ZeroTier** prompt and join the same **Network ID** on each device
+     (authorize devices in ZeroTier Central if the network is private).
   2. In Minecraft, click **Open to LAN** and note the port.
-  3. In Group Detail → **Host LAN**, confirm the auto-detected **Tailscale IP**
+  3. In Group Detail → **Host LAN**, confirm the auto-detected **ZeroTier IP**
      (or tap **Refresh IP** / enter it manually), enter the **Minecraft LAN
-     Port**, tap **Share LAN Session**, and share the `100.x.y.z:port` address
-     from the live card (friends with Tailscale can join it directly and see a
-     **Tailscale** badge).
-  Tailscale works over Wi-Fi and 4G and supports all Minecraft Java versions
-  (including `1.12.2` and `1.16.4`).
+     Port** (optionally tap **Test Port**), and tap **Share LAN Session**.
+     Friends can copy the `ip:port` address from the live card and see the
+     **ZeroTier** badge plus the shared Network ID.
+  ZeroTier works over Wi-Fi and 4G, supports all Minecraft Java versions
+  (including `1.12.2` and `1.16.4`), and supports Layer 2 LAN discovery.
+  If connections time out, check the Windows Firewall helper (`javaw.exe` and
+  the PowerShell fix that sets the ZeroTier adapter to Private).
 - **Alternative methods / manual fallback (all platforms):** Group Detail →
   **Host LAN** → expand **Alternative Methods (playit.gg / Custom bore
   relay)**. Use the built-in `bore` **Start Tunnel** (relay list/custom relay/
@@ -958,19 +999,17 @@ The client credentials live in `lib/config.dart`: the project URL
   available, even if the relay badge is offline).
   - **playit.gg:** create a TCP tunnel to your local Minecraft LAN port, copy
     the public `host:port` it gives you, then share it in the manual field.
-  - **e4mc:** open your singleplayer world with the e4mc mod; it prints a
-    public `host:port` in chat — paste it into the manual field. (`e4mc` is not
-    available for older Minecraft Java versions.)
-  - **ZeroTier:** join the same ZeroTier network, then share
-    `<your-zeroTier-IP>:<lan-port>` (e.g. `10.147.20.5:54321`) manually.
-  - `playit.gg` and ZeroTier work on **all Minecraft Java versions**, including
-    `1.12.2` and `1.16.4`, where `e4mc` is unavailable.
+  - **Tailscale:** join the same tailnet, then share
+    `<your-tailscale-IP>:<lan-port>` (e.g. `100.101.102.103:54321`) manually.
+  - `playit.gg` and Tailscale work on **all Minecraft Java versions**,
+    including `1.12.2` and `1.16.4`.
   - For all manual options, start Minecraft → **Open to LAN**, note the port in
     chat, start your tunnel app, then share the public address here.
 - **Packaging / requirements:** no `bore.exe` or other binary and no VPN library
-  is bundled on Windows or Android; ModSync only detects a Tailscale IP and
-  opens the official Tailscale download page, while users install and run
-  Tailscale separately. The pure Dart `bore` client (alternative method) only
+  is bundled on Windows or Android; ModSync only detects a ZeroTier IP and
+  opens the official ZeroTier download page / Google Play listing, while users
+  install and run ZeroTier separately. The pure Dart `bore` client (alternative
+  method) only
   makes outbound TCP connections to the configured relay(s) (default
   `bore.pub:7835`; no unverified third-party relay is hardcoded) with no router
   port forwarding, admin privileges or native plugin. `WindowsUpdaterService`
@@ -1119,11 +1158,11 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   config with debug fallback and fail-fast on partial config, keeps R8/resource
   shrinking + proguard, `.gitignore` ignores keystores/`key.properties`, CI uses
   JDK 21 + decodes `ANDROID_KEYSTORE_BASE64` + exports env vars and keeps all
-  three artifacts/publishing, pubspec is `1.4.0+6`, `supabase/schema.sql` has
+  three artifacts/publishing, pubspec is `1.5.0+7`, `supabase/schema.sql` has
   the `users_profile` trigger, invite-code backfill/constraint/RPC, history
   delete policy, `lan_sessions` table/grants/RLS/Realtime plus the Phase 6
   `mc_version` / `loader` / `required_mods` columns + array constraint, the
-  v1.4.0 `latest_version = '1.4.0'` and idempotent
+  v1.5.0 `latest_version = '1.5.0'` and idempotent
   `('bore_relays', 'bore.pub:7835')` seed, and the Android foreground service
   manifest entries + Kotlin channel/service files contain the expected
   declarations.
@@ -1163,12 +1202,15 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   validation, ABI selection (arm64 preferred, armv7 fallback, unknown → arm64,
   Windows → windows URL), `resolveAppUpdate`, and `LivePopupQueue` dedupe /
   serial non-stacking / clear behavior.
-- `test/tailscale_helper_test.dart` — `isTailscaleIp` boundaries
-  (`100.64.0.0`..`100.127.255.255`, rejecting `100.63.x.x`, `100.128.x.x`,
-  `192.168.x.x`, malformed values), `buildLanAddress` (host:port, IPv6
-  brackets, port `1..65535` validation), Tailscale host extraction and
-  device-aware download targets (Android Play URL, Windows official URL,
-  fallback URL).
+- `test/zerotier_helper_test.dart` — 16-character hex Network ID validation,
+  IPv4 validation (private/CGNAT accepted, malformed rejected),
+  `buildLanAddress` (host:port, IPv6 brackets, port `1..65535` validation),
+  interface-name matching (`zerotier`/`zt`), device-aware download targets
+  (Android Play URL, Windows official URL, fallback URL) and `ZT:` note
+  encoding/parsing.
+- `test/optional_mods_helper_test.dart` — case-insensitive matching of known
+  optional/client-side mods (`AppleSkin`, `JEI`, `Sodium`, `OptiFine`, ...)
+  while unrelated gameplay mods stay unmatched.
 - `test/windows_updater_service_test.dart` — `detectExtractedRoot` (flat vs
   nested wrapper folder vs missing `modsync.exe`), PowerShell literal quoting
   and `Expand-Archive` command generation, `buildApplyScript` plain batch script
@@ -1223,17 +1265,21 @@ plugins (bore client/relay tests use local loopback `ServerSocket` mocks):
   async probe, rejects invalid custom relays inline without persisting, saves a
   normalized custom relay that overrides the remote list, **Recheck** reports
   `Offline / Unreachable` plus the custom-relay/manual hint (`playit.gg` and
-  ZeroTier including 1.12.2 / 1.16.4), **Reset to default** clears the override
+  Tailscale including 1.12.2 / 1.16.4), **Reset to default** clears the override
   and falls back to the remote list, and manual address sharing still starts a
-  session while the relay is offline. Phase 8 Tailscale flows: Host LAN defaults
-  to the Tailscale section with **Alternative Methods** collapsed, no detected
-  IP shows **Install Tailscale** + free/Wi-Fi & 4G/all-Java-versions hint,
-  install dialog Cancel/Download opens the Android Play URL or Windows download
-  page with `externalApplication`, failed launch shows the URL snackbar,
-  invalid Tailscale IPs are rejected inline, detected IP prefills the field and
-  **Refresh IP** updates it, live preview and **Share LAN Session** publish the
-  `100.x.y.z:port` address, the active card shows a **Tailscale** badge only for
-  `100.64.0.0/10` hosts and **Need Tailscale?** opens the same prompt.
+  session while the relay is offline. Phase 9 ZeroTier flows: Host LAN defaults
+  to the ZeroTier section with **Alternative Methods** collapsed, no detected
+  IP shows **Install ZeroTier** + free/Wi-Fi & 4G/all-Java-versions/Layer 2
+  hint, **Test Port** reports reachable vs not listening, install dialog
+  Cancel/Download opens the Android Play URL or Windows download page with
+  `externalApplication`, failed launch shows the URL snackbar, invalid IPv4 /
+  Network IDs are rejected inline, detected IP prefills the field and **Refresh
+  IP** updates it, the last-used port + Network ID are restored and persisted,
+  Windows firewall help shows/copies the PowerShell fix, live preview and
+  **Share LAN Session** publish `ip:port` with the Network ID marker, the active
+  card shows a **ZeroTier** badge, shared Network ID + **Copy Network ID**, and
+  **Need ZeroTier?** opens the same prompt; optional client-side mods get
+  **Optional / Client** badges and **Ignore Optional** saves them locally.
 
 Not covered by automated tests (needs a real device / backend): SAF folder
 pick / `pickFiles` on Android, drag-and-drop events on Windows, live Supabase
@@ -1242,8 +1288,9 @@ broadcast between two devices), the update download browser launch, real GitHub
 Actions keystore decoding, running `supabase/schema.sql` against the live
 database, the real Android `TunnelForegroundService` + permission dialog on a
 device, a live connection to `bore.pub:7835`, end-to-end Minecraft Java LAN
-connectivity through the tunnel, a real Tailscale install/tailnet connection
-and live Tailscale IP detection on a device.
+connectivity through the tunnel, a real ZeroTier install/network join and live
+ZeroTier IP detection on a device, real Windows Firewall changes, and actual
+LAN port reachability against a running Minecraft world.
 
 ## Troubleshooting
 
@@ -1252,10 +1299,12 @@ and live Tailscale IP detection on a device.
 | `permission denied for table …` (`42501`) or `relation "public.…" does not exist` (`42P01`) | `supabase/schema.sql` has not been applied. Run it in the SQL Editor. |
 | Realtime updates do not arrive / popup never shows | Re-run the Realtime section of `supabase/schema.sql` and verify `pg_publication_tables` lists `mod_recipients`, `mod_transfers`, `groups`, `group_members` (see query above). |
 | LAN card never updates live | Re-run `supabase/schema.sql`; confirm `supabase_realtime` lists `lan_sessions` (`select * from pg_publication_tables where tablename = 'lan_sessions';`) and RLS policy `lan_sessions_select_member` exists. |
-| Tailscale shows **Not Detected** | Install Tailscale from **Host LAN → Install Tailscale**, sign in on the device, connect Tailscale, then tap **Refresh IP**. You can also enter the device's `100.x.y.z` Tailscale IP manually. Tailscale is free (no credit card), works on Wi-Fi and 4G, and supports all Minecraft Java versions including 1.12.2 / 1.16.4. |
-| `Enter a valid Tailscale IP (100.x.y.z).` | Tailscale IPs are in the CGNAT range `100.64.0.0/10` (`100.64.x.x`–`100.127.x.x`). Use the IP shown in the Tailscale app; `192.168.x.x` and other LAN IPs are rejected here (use the manual address or `bore` Alternative Methods instead). |
-| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or every configured relay is down. The error lists the tried endpoints. Check internet access and retry, set a custom relay in **Host LAN → Alternative Methods → Relay Server**, or use **Or share address manually** with playit.gg / e4mc / ZeroTier. |
-| Relay badge shows **Offline / Unreachable** | Open **Alternative Methods (playit.gg / Custom bore relay)** and tap **Recheck**; if still offline, save a custom relay (`host:port`) or use **Or share address manually**. `playit.gg` and ZeroTier work on all Minecraft Java versions including 1.12.2 / 1.16.4 (e4mc is unavailable on older versions). The dialog does not block manual sharing while the relay is offline. |
+| ZeroTier shows **Not Detected** | Install ZeroTier from **Host LAN → Install ZeroTier**, join the same Network ID on each device, authorize them in ZeroTier Central if the network is private, then tap **Refresh IP**. You can also enter the device's ZeroTier IPv4 address manually. ZeroTier is free (no credit card), works on Wi-Fi and 4G, supports all Minecraft Java versions including 1.12.2 / 1.16.4, and supports Layer 2 LAN discovery. |
+| `Enter a valid IPv4 address (e.g. 10.147.20.5).` | Enter the IPv4 address ZeroTier assigned to the device (e.g. `10.147.20.5` or another private subnet). |
+| `Enter a valid 16-character ZeroTier Network ID (hex) or leave it empty.` | Network IDs are exactly 16 hexadecimal characters. Copy it from ZeroTier Central, or leave the optional field blank. |
+| ZeroTier friends time out joining | Allow `javaw.exe` (Private & Public) in Windows Firewall (`firewall.cpl`), then open **Host LAN → Connection timed out? / Firewall help** and on Windows tap **Copy PowerShell Fix** to set the ZeroTier adapter to Private. Also confirm every device joined and was authorized on the same Network ID, and that **Test Port** reports reachable on the host. |
+| *"Could not reach bore.pub:7835…"* / *"Timed out after 15s…"* | The device is offline, a firewall blocks outbound TCP 7835, or every configured relay is down. The error lists the tried endpoints. Check internet access and retry, set a custom relay in **Host LAN → Alternative Methods → Relay Server**, or use **Or share address manually** with playit.gg / Tailscale. |
+| Relay badge shows **Offline / Unreachable** | Open **Alternative Methods (playit.gg / Custom bore relay)** and tap **Recheck**; if still offline, save a custom relay (`host:port`) or use **Or share address manually**. `playit.gg` and Tailscale work on all Minecraft Java versions including 1.12.2 / 1.16.4. The dialog does not block manual sharing while the relay is offline. |
 | App ignores `app_config.bore_relays` | Ensure the row exists in `app_config` (`insert into public.app_config (key, value) values ('bore_relays', 'bore.pub:7835') on conflict (key) do nothing;`), use comma/newline-separated `host:port` entries, and remember a saved custom relay overrides the remote list. Missing rows/network errors fall back to the custom relay then `bore.pub:7835`. |
 | *"This bore server requires authentication (challenge)…"* | The relay requires auth, which ModSync's pure Dart client does not support; ModSync automatically tries the next configured relay if one exists, otherwise use a custom relay that supports bore or a manual address. |
 | Android tunnel dies when switching to Minecraft | Keep the ongoing `ModSync Tunnel active` notification enabled and exclude ModSync from battery optimization (Settings → Apps → ModSync → Battery → Unrestricted). If notification permission was denied the tunnel still runs, but the system may kill it in the background. |
@@ -1266,7 +1315,7 @@ and live Tailscale IP detection on a device.
 | Host never sees a friend's missing-mod request | Requests use the transient Supabase Realtime broadcast `lan_mod_request` on `modsync:lan_requests:<group_id>`; the host must have the group's detail screen open with the active LAN session and both devices online. No SQL change is required. |
 | **Stop Hosting** missing | Only the current session host or the group owner can stop a LAN session. |
 | *"Could not start LAN session: … another row violates row-level security"* | Apply the Phase 5/6 `lan_sessions` policies from `supabase/schema.sql`; only group members can insert/update as themselves. |
-| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.4.0`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
+| Update banner never appears but a newer version exists | Check `app_config.latest_version` is numeric (`1.5.0`), the URL for *this* platform/ABI is a full `https://…` URL, and the installed version is older. Manual check (AppBar button) shows a reason. |
 | *"Could not find the function public.join_group_by_code"* | Run `supabase/schema.sql`. |
 | *"No invite code is configured on the server"* / *"Invalid invite code."* | Check `app_config.invite_code`; comparison is case-sensitive and trimmed. |
 | *"That name is taken"* / *"That name is already registered"* | `users_profile.username` is unique (case-insensitive). Pick another name or sign in with the PIN. |
@@ -1294,15 +1343,16 @@ and live Tailscale IP detection on a device.
 - In-app APK download/install (updates open the download URL in the browser).
 - Syncing local profiles between devices; profiles stay in `shared_preferences`.
 - True background / closed-app push notifications: no Firebase or FCM is
-  integrated in v1.4.0. Realtime popups only work while the app is running;
+  integrated in v1.5.0. Realtime popups only work while the app is running;
   closed-app notifications require a future Firebase Cloud Messaging (FCM)
   phase with a server-side push sender.
 - Real byte-level upload progress or resumable uploads (the batch UI reports
   `Uploading n/total...` per file, and each file is capped at 50 MB).
-- Bundling or auto-updating `bore.exe` or Tailscale in the repository/CI (no
+- Bundling or auto-updating `bore.exe` or ZeroTier in the repository/CI (no
   longer needed: the pure Dart `bore` client hosts on Android and Windows, and
-  Tailscale is a separate user-installed app opened via the official download
-  URL); built-in VPN drivers, admin privileges, native plugins, authenticated
-  bore relays, and UDP/broadcast forwarding are intentionally out of scope —
-  ModSync detects/helps install Tailscale, runs a user-space `bore` TCP tunnel
-  as an alternative (Minecraft Java Edition), or shares a manual address.
+  ZeroTier is a separate user-installed app opened via the official download
+  URL / Google Play); built-in VPN drivers, admin privileges, native plugins,
+  authenticated bore relays, and UDP/broadcast forwarding are intentionally out
+  of scope — ModSync detects/helps install ZeroTier (and copies a firewall fix),
+  runs a user-space `bore` TCP tunnel as an alternative (Minecraft Java
+  Edition), or shares a manual address.

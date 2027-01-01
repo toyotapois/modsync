@@ -16,6 +16,7 @@ import '../services/bore_relay_store.dart';
 import '../services/cloud_service.dart';
 import '../services/folder_service.dart';
 import '../services/ignored_mods_store.dart';
+import '../services/lan_defaults_store.dart';
 import '../services/lan_tunnel_service.dart';
 import '../services/profile_store.dart';
 import '../services/realtime_events.dart';
@@ -25,7 +26,8 @@ import '../utils/bore_relay.dart';
 import '../utils/cloud_errors.dart';
 import '../utils/format.dart';
 import '../utils/lan_address.dart';
-import '../utils/tailscale_helper.dart';
+import '../utils/optional_mods_helper.dart';
+import '../utils/zerotier_helper.dart';
 import '../widgets/common.dart';
 import '../widgets/text_prompt_dialog.dart';
 
@@ -48,8 +50,10 @@ class GroupDetailScreen extends StatefulWidget {
     this.tunnelService,
     this.boreRelayStore,
     this.relayProbe,
-    this.detectTailscaleIp,
+    this.detectZeroTierIp,
+    this.testLanPort,
     this.openUrl,
+    this.lanDefaultsStore,
   });
 
   final CloudService cloud;
@@ -71,11 +75,17 @@ class GroupDetailScreen extends StatefulWidget {
   /// Test hook: replaces the TCP relay reachability probe.
   final RelayProbe? relayProbe;
 
-  /// Test hook: replaces local Tailscale IP detection.
-  final Future<String?> Function()? detectTailscaleIp;
+  /// Test hook: replaces local ZeroTier IP detection.
+  final Future<String?> Function()? detectZeroTierIp;
 
-  /// Test hook: replaces external URL launch for Tailscale install prompts.
+  /// Test hook: replaces the local Minecraft LAN port connectivity check.
+  final Future<bool> Function(int port)? testLanPort;
+
+  /// Test hook: replaces external URL launch for ZeroTier install prompts.
   final ExternalUrlOpener? openUrl;
+
+  /// Test hook: replaces local last-used LAN port / Network ID persistence.
+  final LanDefaultsStore? lanDefaultsStore;
 
   @override
   State<GroupDetailScreen> createState() => _GroupDetailScreenState();
@@ -135,19 +145,24 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   bool get _isWindowsPlatform =>
       defaultTargetPlatform == TargetPlatform.windows;
 
-  Future<String?> _detectTailscaleIp() {
-    final detector = widget.detectTailscaleIp;
+  Future<String?> _detectZeroTierIp() {
+    final detector = widget.detectZeroTierIp;
     if (detector != null) return detector();
-    return detectLocalTailscaleIp();
+    return detectLocalZeroTierIp();
   }
 
-  Future<void> _showTailscaleInstallPrompt() {
-    return showTailscaleInstallPrompt(
+  Future<void> _showZeroTierInstallPrompt() {
+    return showZeroTierInstallPrompt(
       context,
       isAndroid: _isAndroidPlatform,
       isWindows: _isWindowsPlatform,
       openUrl: widget.openUrl,
     );
+  }
+
+  bool _isZeroTierSession(LanSession session) {
+    if (parseZeroTierNote(session.note).networkId != null) return true;
+    return isZeroTierLanAddress(session.address);
   }
 
   @override
@@ -610,6 +625,28 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     _showSnack('$name will be ignored for LAN checks on this device.');
   }
 
+  Future<void> _ignoreOptionalMods(List<String> names) async {
+    if (names.isEmpty) return;
+    int added;
+    try {
+      added = await _ignoredMods.addAll(names);
+    } catch (error) {
+      if (!mounted) return;
+      _showSnack(
+        'Could not save the optional mods: ${friendlyCloudError(error)}',
+        isError: true,
+      );
+      return;
+    }
+    if (!mounted) return;
+    _showSnack(
+      added == 0
+          ? 'Those optional mods are already ignored.'
+          : 'Ignored $added optional client-side '
+                '${added == 1 ? 'mod' : 'mods'} on this device.',
+    );
+  }
+
   Future<void> _disableSelectedExtras() async {
     final result = _compareResult;
     if (_modActionBusy || result == null) return;
@@ -901,8 +938,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
         cloud: widget.cloud,
         relayStore: widget.boreRelayStore,
         relayProbe: widget.relayProbe,
-        detectTailscaleIp: _detectTailscaleIp,
+        detectZeroTierIp: _detectZeroTierIp,
+        testLanPort: widget.testLanPort,
         openUrl: widget.openUrl,
+        lanDefaultsStore: widget.lanDefaultsStore,
       ),
     );
     if (request == null || _disposed || !mounted) return;
@@ -1037,6 +1076,11 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
   Future<void> _copyLanAddress(String address) async {
     await Clipboard.setData(ClipboardData(text: address));
     _showSnack('LAN address $address copied.');
+  }
+
+  Future<void> _copyNetworkId(String networkId) async {
+    await Clipboard.setData(ClipboardData(text: networkId));
+    _showSnack('Network ID $networkId copied.');
   }
 
   Future<void> _load({
@@ -1498,17 +1542,50 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                   ),
                 ),
               ),
-              if (isTailscaleLanAddress(session.address)) ...[
+              if (_isZeroTierSession(session)) ...[
                 const SizedBox(height: 6),
                 Align(
                   alignment: Alignment.centerLeft,
                   child: Tag(
-                    'Tailscale',
-                    key: const ValueKey('lan-tailscale-badge'),
+                    'ZeroTier',
+                    key: const ValueKey('lan-zerotier-badge'),
                     icon: Icons.hub_outlined,
                     background: colors.secondaryContainer,
                     foreground: colors.onSecondaryContainer,
                   ),
+                ),
+              ],
+              if (parseZeroTierNote(session.note).networkId != null) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.fingerprint_outlined,
+                      size: 15,
+                      color: colors.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: SelectableText(
+                        'Network ID: ${parseZeroTierNote(session.note).networkId}',
+                        key: const ValueKey('lan-network-id-text'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('lan-copy-network-id'),
+                      onPressed: busy
+                          ? null
+                          : () => _copyNetworkId(
+                              parseZeroTierNote(session.note).networkId!,
+                            ),
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      label: const Text('Copy Network ID'),
+                    ),
+                  ],
                 ),
               ],
               const SizedBox(height: 8),
@@ -1575,7 +1652,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
               ],
               if (session.requiredMods.isNotEmpty)
                 _buildRequiredModsSection(theme, session),
-              if (session.note != null && session.note!.isNotEmpty) ...[
+              if (parseZeroTierNote(session.note).note != null) ...[
                 const SizedBox(height: 6),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1591,7 +1668,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                     const SizedBox(width: 5),
                     Expanded(
                       child: Text(
-                        session.note!,
+                        parseZeroTierNote(session.note).note!,
                         key: const ValueKey('lan-note-text'),
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colors.onSurfaceVariant,
@@ -1625,12 +1702,12 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                     label: const Text('Copy IP'),
                   ),
                   OutlinedButton.icon(
-                    key: const ValueKey('lan-need-tailscale'),
+                    key: const ValueKey('lan-need-zerotier'),
                     onPressed: busy
                         ? null
-                        : () => unawaited(_showTailscaleInstallPrompt()),
+                        : () => unawaited(_showZeroTierInstallPrompt()),
                     icon: const Icon(Icons.help_outline, size: 18),
-                    label: const Text('Need Tailscale?'),
+                    label: const Text('Need ZeroTier?'),
                   ),
                   if (canStop)
                     OutlinedButton.icon(
@@ -1679,7 +1756,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                 const SizedBox(height: 8),
               ],
               Text(
-                'Host a Minecraft LAN world for this group: use Tailscale for '
+                'Host a Minecraft LAN world for this group: use ZeroTier for '
                 'the easiest hosting across Wi-Fi and 4G on all Minecraft Java '
                 'versions, or fall back to a bore tunnel / manual address.',
                 style: theme.textTheme.bodySmall?.copyWith(
@@ -1771,6 +1848,10 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
     final disabled = result?.disabled.length ?? 0;
     final actionBusy = _modActionBusy || _compareLoading;
     final ignoredCount = _ignoredMods.ignoredModNames.length;
+    final optionalBlockers = <String>[
+      if (result != null)
+        ...[...result.missing, ...result.disabled].where(isKnownOptionalMod),
+    ];
     final selectedExtrasCount =
         result?.extras
             .where((name) => _selectedExtras.contains(name.toLowerCase()))
@@ -1963,8 +2044,31 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                             : 'Request Missing',
                       ),
                     ),
+                  if (optionalBlockers.isNotEmpty)
+                    OutlinedButton.icon(
+                      key: const ValueKey('lan-ignore-optional'),
+                      onPressed: actionBusy
+                          ? null
+                          : () => _ignoreOptionalMods(optionalBlockers),
+                      icon: const Icon(Icons.visibility_off_outlined, size: 18),
+                      label: const Text('Ignore Optional'),
+                    ),
                 ],
               ),
+              if (result != null && result.ignoredRequired.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '${result.ignoredRequired.length} optional '
+                    '${result.ignoredRequired.length == 1 ? 'mod is' : 'mods are'} '
+                    'hidden as Client-side ignored.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
               if (result != null && result.extras.isNotEmpty) ...[
                 const Divider(height: 22),
                 Row(
@@ -2022,10 +2126,39 @@ class _GroupDetailScreenState extends State<GroupDetailScreen>
                               : (value) => _onToggleExtraSelection(name, value),
                         ),
                         Expanded(
-                          child: Text(
-                            name,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall,
+                          child: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  name,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ),
+                              if (isKnownOptionalMod(name)) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  key: ValueKey(
+                                    'lan-optional-badge-extra-$name',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colors.surfaceContainerHighest,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    'Optional / Client',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: colors.onSurfaceVariant,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                         Tooltip(
@@ -2524,6 +2657,9 @@ _RequiredModStatus _requiredModStatus(
   if (result.disabled.any((item) => item.toLowerCase() == key)) {
     return _RequiredModStatus.disabled;
   }
+  if (result.ignoredRequired.any((item) => item.toLowerCase() == key)) {
+    return _RequiredModStatus.matched;
+  }
   return _RequiredModStatus.missing;
 }
 
@@ -2583,6 +2719,25 @@ class _RequiredModBadge extends StatelessWidget {
                 ),
               ),
             ),
+            if (isKnownOptionalMod(name)) ...[
+              const SizedBox(width: 4),
+              Container(
+                key: ValueKey('lan-optional-badge-$name'),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                decoration: BoxDecoration(
+                  color: colors.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  'Optional / Client',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -2590,44 +2745,44 @@ class _RequiredModBadge extends StatelessWidget {
   }
 }
 
-/// Shows the device-aware Tailscale install confirmation dialog and opens the
+/// Shows the device-aware ZeroTier install confirmation dialog and opens the
 /// matching download URL via `url_launcher` when the user confirms.
-Future<void> showTailscaleInstallPrompt(
+Future<void> showZeroTierInstallPrompt(
   BuildContext context, {
   required bool isAndroid,
   required bool isWindows,
   ExternalUrlOpener? openUrl,
 }) async {
-  final target = detectTailscaleDownloadTarget(
+  final target = detectZeroTierDownloadTarget(
     isAndroid: isAndroid,
     isWindows: isWindows,
   );
-  final message = target.url == tailscaleAndroidUrl
-      ? 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
+  final message = target.url == zeroTierAndroidUrl
+      ? 'ZeroTier is required for the easiest LAN hosting across Wi-Fi & 4G. '
             'Do you want to open Google Play to download it?'
-      : target.url == tailscaleWindowsUrl
-      ? 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
-            'Do you want to open the official Tailscale download page for '
+      : target.url == zeroTierWindowsUrl
+      ? 'ZeroTier is required for the easiest LAN hosting across Wi-Fi & 4G. '
+            'Do you want to open the official ZeroTier download page for '
             '${target.label} to download it?'
-      : 'Tailscale is required for the easiest LAN hosting across Wi-Fi & 4G. '
-            'Do you want to open the official Tailscale download page to '
+      : 'ZeroTier is required for the easiest LAN hosting across Wi-Fi & 4G. '
+            'Do you want to open the official ZeroTier download page to '
             'download it?';
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) {
       return AlertDialog(
-        key: const ValueKey('tailscale-install-dialog'),
+        key: const ValueKey('zerotier-install-dialog'),
         icon: const Icon(Icons.hub_outlined),
-        title: Text('Install Tailscale (${target.label})'),
+        title: Text('Install ZeroTier (${target.label})'),
         content: Text(message),
         actions: [
           TextButton(
-            key: const ValueKey('tailscale-install-cancel'),
+            key: const ValueKey('zerotier-install-cancel'),
             onPressed: () => Navigator.of(dialogContext).pop(false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            key: const ValueKey('tailscale-install-download'),
+            key: const ValueKey('zerotier-install-download'),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Download Now'),
           ),
@@ -2672,7 +2827,8 @@ class _LanStartRequest {
   /// Relays to try in order for the built-in bore tunnel.
   final List<BoreRelay> relays;
 
-  /// Public `host:port` address for manual sharing (playit.gg / e4mc / ZeroTier).
+  /// Public `host:port` address for manual sharing
+  /// (playit.gg / Tailscale / custom).
   final String? manualAddress;
 
   final String? note;
@@ -2681,10 +2837,11 @@ class _LanStartRequest {
   final List<String> requiredMods;
 }
 
-/// Host LAN dialog: Tailscale-first hosting (auto-detected IP, install helper,
-/// live address preview and Share LAN Session), optional metadata/Required Mods
-/// from a local profile, plus a collapsed Alternative Methods section with the
-/// existing bore relay probe/tunnel and manual address fallback.
+/// Host LAN dialog: ZeroTier-first hosting (auto-detected IP, install helper,
+/// Network ID, live address preview, local port test and Share LAN Session),
+/// optional metadata/Required Mods from a local profile, plus a collapsed
+/// Alternative Methods section with the existing bore relay probe/tunnel and
+/// manual address fallback.
 class _LanHostDialog extends StatefulWidget {
   const _LanHostDialog({
     required this.isAndroid,
@@ -2693,8 +2850,10 @@ class _LanHostDialog extends StatefulWidget {
     this.profiles,
     this.relayStore,
     this.relayProbe,
-    this.detectTailscaleIp,
+    this.detectZeroTierIp,
+    this.testLanPort,
     this.openUrl,
+    this.lanDefaultsStore,
   });
 
   final bool isAndroid;
@@ -2703,15 +2862,18 @@ class _LanHostDialog extends StatefulWidget {
   final ProfileStore? profiles;
   final BoreRelayStore? relayStore;
   final RelayProbe? relayProbe;
-  final Future<String?> Function()? detectTailscaleIp;
+  final Future<String?> Function()? detectZeroTierIp;
+  final Future<bool> Function(int port)? testLanPort;
   final ExternalUrlOpener? openUrl;
+  final LanDefaultsStore? lanDefaultsStore;
 
   @override
   State<_LanHostDialog> createState() => _LanHostDialogState();
 }
 
 class _LanHostDialogState extends State<_LanHostDialog> {
-  final TextEditingController _tailscaleIp = TextEditingController();
+  final TextEditingController _zeroTierIp = TextEditingController();
+  final TextEditingController _networkId = TextEditingController();
   final TextEditingController _port = TextEditingController();
   final TextEditingController _manual = TextEditingController();
   final TextEditingController _note = TextEditingController();
@@ -2727,9 +2889,14 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   bool? _notificationGranted;
   String? _profileMessage;
 
-  // Tailscale primary section.
-  String? _detectedTailscaleIp;
-  bool _detectingTailscale = true;
+  // ZeroTier primary section.
+  String? _detectedZeroTierIp;
+  bool _detectingZeroTier = true;
+  bool _testingPort = false;
+  bool? _portTestReachable;
+  int? _portTestedPort;
+  final _defaultsStore = LanDefaultsStore();
+  late final LanDefaultsStore _lanDefaults;
 
   // Relay Server section.
   late final BoreRelayStore _relayStore;
@@ -2747,10 +2914,12 @@ class _LanHostDialogState extends State<_LanHostDialog> {
   @override
   void initState() {
     super.initState();
+    _lanDefaults = widget.lanDefaultsStore ?? _defaultsStore;
     _relayStore = widget.relayStore ?? BoreRelayStore();
     _relayProbe = widget.relayProbe ?? ((relay) => probeRelay(relay));
     unawaited(_initRelay());
-    unawaited(_refreshTailscaleIp(initial: true));
+    unawaited(_loadLastUsedDefaults());
+    unawaited(_refreshZeroTierIp(initial: true));
     if (widget.isAndroid) {
       unawaited(_checkNotificationPermission());
     }
@@ -2766,7 +2935,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
 
   @override
   void dispose() {
-    _tailscaleIp.dispose();
+    _zeroTierIp.dispose();
+    _networkId.dispose();
     _port.dispose();
     _manual.dispose();
     _note.dispose();
@@ -2776,28 +2946,118 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     super.dispose();
   }
 
-  Future<void> _refreshTailscaleIp({bool initial = false}) async {
+  Future<void> _loadLastUsedDefaults() async {
+    LanDefaults defaults;
+    try {
+      defaults = await _lanDefaults.load();
+    } catch (_) {
+      defaults = const LanDefaults();
+    }
+    if (!mounted) return;
+    setState(() {
+      if (_port.text.trim().isEmpty && defaults.port != null) {
+        _port.text = '${defaults.port}';
+      }
+      if (_networkId.text.trim().isEmpty && defaults.networkId != null) {
+        _networkId.text = defaults.networkId!;
+      }
+    });
+  }
+
+  Future<void> _persistDefaults({
+    int? port,
+    String? networkId,
+    bool saveNetworkId = false,
+  }) async {
+    try {
+      await _lanDefaults.save(
+        port: port,
+        networkId: saveNetworkId ? (networkId ?? '') : null,
+      );
+    } catch (_) {
+      // Persistence is a convenience; sharing must never fail because of it.
+    }
+  }
+
+  Future<void> _refreshZeroTierIp({bool initial = false}) async {
     if (!initial && mounted) {
-      setState(() => _detectingTailscale = true);
+      setState(() => _detectingZeroTier = true);
     }
     String? ip;
     try {
-      final detector = widget.detectTailscaleIp;
-      ip = await (detector != null ? detector() : detectLocalTailscaleIp());
+      final detector = widget.detectZeroTierIp;
+      ip = await (detector != null ? detector() : detectLocalZeroTierIp());
     } catch (_) {
       ip = null;
     }
     if (!mounted) return;
     final cleanIp = ip?.trim();
     setState(() {
-      _detectingTailscale = false;
-      _detectedTailscaleIp = (cleanIp != null && cleanIp.isNotEmpty)
+      _detectingZeroTier = false;
+      _detectedZeroTierIp = (cleanIp != null && cleanIp.isNotEmpty)
           ? cleanIp
           : null;
-      if (_detectedTailscaleIp != null) {
-        _tailscaleIp.text = _detectedTailscaleIp!;
+      if (_detectedZeroTierIp != null) {
+        _zeroTierIp.text = _detectedZeroTierIp!;
       }
     });
+  }
+
+  Future<void> _runPortTest() async {
+    if (_testingPort) return;
+    final ip = _zeroTierIp.text.trim();
+    if (ip.isEmpty) {
+      setState(() {
+        _error = 'Enter your ZeroTier IP (e.g. 10.147.20.5).';
+        _portTestReachable = null;
+      });
+      return;
+    }
+    if (!isValidIpv4(ip)) {
+      setState(() {
+        _error = 'Enter a valid IPv4 address (e.g. 10.147.20.5).';
+        _portTestReachable = null;
+      });
+      return;
+    }
+    final problem = validateLanPort(_port.text);
+    if (problem != null) {
+      setState(() {
+        _error = problem;
+        _portTestReachable = null;
+      });
+      return;
+    }
+    final port = int.parse(_port.text.trim());
+    setState(() {
+      _error = null;
+      _testingPort = true;
+      _portTestReachable = null;
+      _portTestedPort = port;
+    });
+    bool reachable;
+    try {
+      final checker = widget.testLanPort;
+      reachable = await (checker != null
+          ? checker(port)
+          : testLocalLanPort(port));
+    } catch (_) {
+      reachable = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _testingPort = false;
+      _portTestReachable = reachable;
+      _portTestedPort = port;
+    });
+  }
+
+  Future<void> _copyFirewallFix() async {
+    await Clipboard.setData(ClipboardData(text: zeroTierFirewallFixCommand));
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text('Firewall fix command copied.')),
+    );
   }
 
   Future<void> _initRelay() async {
@@ -3002,11 +3262,19 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     setState(_selectedMods.clear);
   }
 
-  _LanStartRequest _buildRequest({int? borePort, String? manualAddress}) {
+  _LanStartRequest _buildRequest({
+    int? borePort,
+    String? manualAddress,
+    String? networkId,
+  }) {
+    final rawNote = normalizeLanNote(_note.text);
+    final note = networkId == null
+        ? rawNote
+        : encodeZeroTierNote(rawNote, networkId);
     return _LanStartRequest(
       borePort: borePort,
       manualAddress: manualAddress,
-      note: normalizeLanNote(_note.text),
+      note: note,
       mcVersion: normalizeLanMeta(_mcVersion.text),
       loader: normalizeLanMeta(_loader.text),
       requiredMods: sanitizeRequiredMods(<String>[
@@ -3017,14 +3285,29 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     );
   }
 
-  void _submitTailscale() {
-    final ip = _tailscaleIp.text.trim();
+  void _clearPortTest() {
+    _portTestReachable = null;
+    _portTestedPort = null;
+  }
+
+  Future<void> _submitZeroTier() async {
+    final ip = _zeroTierIp.text.trim();
     if (ip.isEmpty) {
-      setState(() => _error = 'Enter your Tailscale IP (100.x.y.z).');
+      setState(() => _error = 'Enter your ZeroTier IP (e.g. 10.147.20.5).');
       return;
     }
-    if (!isTailscaleIp(ip)) {
-      setState(() => _error = 'Enter a valid Tailscale IP (100.x.y.z).');
+    if (!isValidIpv4(ip)) {
+      setState(() => _error = 'Enter a valid IPv4 address (e.g. 10.147.20.5).');
+      return;
+    }
+    final cleanNetworkId = _networkId.text.trim();
+    if (cleanNetworkId.isNotEmpty &&
+        !isValidZeroTierNetworkId(cleanNetworkId)) {
+      setState(
+        () => _error =
+            'Enter a valid 16-character ZeroTier Network ID (hex) or leave it '
+            'empty.',
+      );
       return;
     }
     final problem = validateLanPort(_port.text);
@@ -3037,14 +3320,25 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     try {
       address = buildLanAddress(ip, port);
     } catch (_) {
-      setState(() => _error = 'Enter a valid Tailscale IP (100.x.y.z).');
+      setState(() => _error = 'Enter a valid IPv4 address (e.g. 10.147.20.5).');
       return;
     }
     setState(() => _error = null);
-    Navigator.of(context).pop(_buildRequest(manualAddress: address));
+    await _persistDefaults(
+      port: port,
+      networkId: cleanNetworkId,
+      saveNetworkId: true,
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop(
+      _buildRequest(
+        manualAddress: address,
+        networkId: cleanNetworkId.isEmpty ? null : cleanNetworkId,
+      ),
+    );
   }
 
-  void _submitTunnel() {
+  Future<void> _submitTunnel() async {
     final problem = validateLanPort(_port.text);
     if (problem != null) {
       setState(() => _error = problem);
@@ -3052,12 +3346,14 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     }
     final port = int.parse(_port.text.trim());
     setState(() => _error = null);
+    await _persistDefaults(port: port);
+    if (!mounted) return;
     Navigator.of(context).pop(_buildRequest(borePort: port));
   }
 
-  String get _tailscalePreview {
-    final ip = _tailscaleIp.text.trim();
-    final host = ip.isEmpty ? '100.x.y.z' : ip;
+  String get _zeroTierPreview {
+    final ip = _zeroTierIp.text.trim();
+    final host = ip.isEmpty ? '10.x.x.x' : ip;
     final rawPort = _port.text.trim();
     final port = int.tryParse(rawPort);
     if (port != null && port >= 1 && port <= 65535) {
@@ -3067,50 +3363,36 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     return '$host:$shownPort';
   }
 
-  Widget _buildTailscaleSection(ThemeData theme) {
+  Widget _buildZeroTierSection(ThemeData theme) {
     final colors = theme.colorScheme;
-    final connected = _detectedTailscaleIp != null;
-    final statusLabel = _detectingTailscale
-        ? 'Checking Tailscale...'
+    final connected = _detectedZeroTierIp != null;
+    final statusLabel = _detectingZeroTier
+        ? 'Checking ZeroTier...'
         : connected
-        ? 'Tailscale Connected'
-        : 'Tailscale Not Detected';
+        ? 'ZeroTier Connected'
+        : 'ZeroTier Not Detected';
     final statusBg = connected
         ? colors.tertiaryContainer
         : colors.surfaceContainerHigh;
     final statusFg = connected
         ? colors.onTertiaryContainer
         : colors.onSurfaceVariant;
-    final installButton = connected
-        ? TextButton.icon(
-            key: const ValueKey('lan-tailscale-install'),
-            onPressed: () => unawaited(
-              showTailscaleInstallPrompt(
-                context,
-                isAndroid: widget.isAndroid,
-                isWindows: widget.isWindows,
-                openUrl: widget.openUrl,
-              ),
-            ),
-            icon: const Icon(Icons.download_outlined, size: 16),
-            label: const Text('Install Tailscale'),
-          )
-        : FilledButton.tonalIcon(
-            key: const ValueKey('lan-tailscale-install'),
-            onPressed: () => unawaited(
-              showTailscaleInstallPrompt(
-                context,
-                isAndroid: widget.isAndroid,
-                isWindows: widget.isWindows,
-                openUrl: widget.openUrl,
-              ),
-            ),
-            icon: const Icon(Icons.download_outlined, size: 18),
-            label: const Text('Install Tailscale'),
-          );
+    final installButton = FilledButton.tonalIcon(
+      key: const ValueKey('lan-zerotier-install'),
+      onPressed: () => unawaited(
+        showZeroTierInstallPrompt(
+          context,
+          isAndroid: widget.isAndroid,
+          isWindows: widget.isWindows,
+          openUrl: widget.openUrl,
+        ),
+      ),
+      icon: const Icon(Icons.download_outlined, size: 18),
+      label: const Text('Install ZeroTier'),
+    );
 
     return Container(
-      key: const ValueKey('lan-tailscale-section'),
+      key: const ValueKey('lan-zerotier-section'),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: colors.surfaceContainerHighest,
@@ -3125,14 +3407,14 @@ class _LanHostDialogState extends State<_LanHostDialog> {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Tailscale',
+                  'ZeroTier',
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
               Container(
-                key: const ValueKey('lan-tailscale-status'),
+                key: const ValueKey('lan-zerotier-status'),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
                   color: statusBg,
@@ -3147,12 +3429,12 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                 ),
               ),
               IconButton(
-                key: const ValueKey('lan-tailscale-refresh'),
+                key: const ValueKey('lan-zerotier-refresh'),
                 tooltip: 'Refresh IP',
                 visualDensity: VisualDensity.compact,
-                onPressed: _detectingTailscale
+                onPressed: _detectingZeroTier
                     ? null
-                    : () => unawaited(_refreshTailscaleIp()),
+                    : () => unawaited(_refreshZeroTierIp()),
                 icon: const Icon(Icons.refresh, size: 18),
               ),
             ],
@@ -3169,8 +3451,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: SelectableText(
-                    _detectedTailscaleIp!,
-                    key: const ValueKey('lan-tailscale-detected-ip'),
+                    _detectedZeroTierIp!,
+                    key: const ValueKey('lan-zerotier-detected-ip'),
                     style: theme.textTheme.bodyMedium?.copyWith(
                       fontFamily: 'monospace',
                       fontWeight: FontWeight.w700,
@@ -3181,9 +3463,10 @@ class _LanHostDialogState extends State<_LanHostDialog> {
             ),
           ] else
             Text(
-              'Tailscale is free (no credit card), works on Wi-Fi and 4G, and '
-              'supports all Minecraft Java versions (1.12.2, 1.16.4, etc.).',
-              key: const ValueKey('lan-tailscale-hint'),
+              'ZeroTier is free (no credit card), works on Wi-Fi & 4G, supports '
+              'all Minecraft Java versions (1.12.2, 1.16.4, etc.), and supports '
+              'Layer 2 LAN discovery.',
+              key: const ValueKey('lan-zerotier-hint'),
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colors.onSurfaceVariant,
                 height: 1.3,
@@ -3193,16 +3476,36 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           Align(alignment: Alignment.centerLeft, child: installButton),
           const SizedBox(height: 8),
           TextField(
-            key: const ValueKey('lan-tailscale-ip-field'),
-            controller: _tailscaleIp,
-            keyboardType: TextInputType.number,
+            key: const ValueKey('lan-zerotier-ip-field'),
+            controller: _zeroTierIp,
+            keyboardType: TextInputType.text,
             textInputAction: TextInputAction.next,
-            onChanged: (_) => setState(() {}),
+            onChanged: (_) => setState(_clearPortTest),
             decoration: const InputDecoration(
-              labelText: 'Tailscale IP',
-              hintText: '100.x.y.z',
-              helperText: 'Auto-filled when Tailscale is running; editable.',
+              labelText: 'ZeroTier IP',
+              hintText: '10.x.x.x',
+              helperText: 'Auto-filled when ZeroTier is running; editable.',
               isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
+          KeyedSubtree(
+            key: const ValueKey('lan-zerotier-network-field'),
+            child: TextField(
+              key: const ValueKey('lan-zerotier-network-id-field'),
+              controller: _networkId,
+              maxLength: 16,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: 'ZeroTier Network ID',
+                hintText: '16-character hex (optional)',
+                helperText:
+                    'Shared with this group so friends can join the same '
+                    'network.',
+                helperMaxLines: 2,
+                counterText: '',
+                isDense: true,
+              ),
             ),
           ),
         ],
@@ -3248,9 +3551,9 @@ class _LanHostDialogState extends State<_LanHostDialog> {
     );
   }
 
-  Widget _buildTailscaleGuide(ThemeData theme) {
+  Widget _buildZeroTierGuide(ThemeData theme) {
     return Container(
-      key: const ValueKey('lan-tailscale-guide'),
+      key: const ValueKey('lan-zerotier-guide'),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: theme.colorScheme.surfaceContainerHighest,
@@ -3260,7 +3563,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            'HOW TO HOST WITH TAILSCALE',
+            'HOW TO HOST WITH ZEROTIER',
             style: theme.textTheme.labelSmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
               letterSpacing: 0.5,
@@ -3271,8 +3574,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           _buildGuideStep(
             theme,
             '1',
-            'Open Tailscale & sign in (same network / Node Sharing with '
-                'friends).',
+            'Open ZeroTier & join the same Network ID (authorize devices in '
+                'ZeroTier Central if private).',
           ),
           _buildGuideStep(
             theme,
@@ -3282,7 +3585,81 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           _buildGuideStep(
             theme,
             '3',
-            'Enter the port above & tap Share LAN Session.',
+            'Enter the port above, optionally test it, and tap Share LAN '
+                'Session.',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFirewallHelp(ThemeData theme) {
+    final colors = theme.colorScheme;
+    return Theme(
+      data: theme.copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        key: const ValueKey('lan-firewall-help'),
+        initiallyExpanded: false,
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(bottom: 4),
+        title: Text(
+          'Connection timed out? / Firewall help',
+          style: theme.textTheme.labelLarge?.copyWith(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        children: [
+          Container(
+            key: const ValueKey('lan-firewall-content'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: colors.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'On Windows, allow javaw.exe (Private & Public) in Windows '
+                  'Firewall (open firewall.cpl) and make sure the ZeroTier '
+                  'adapter is a Private network. Otherwise Windows may drop '
+                  'Minecraft LAN connections with "Connection timed out".',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+                ),
+                if (widget.isWindows) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'PowerShell fix (sets the ZeroTier adapter to Private):',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  SelectableText(
+                    zeroTierFirewallFixCommand,
+                    key: const ValueKey('lan-firewall-command'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      height: 1.35,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('lan-copy-firewall-fix'),
+                      onPressed: () => unawaited(_copyFirewallFix()),
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      label: const Text('Copy PowerShell Fix'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
       ),
@@ -3396,8 +3773,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
               ),
               child: Text(
                 'Relay looks offline. Try a custom relay below, or use "Or '
-                'share address manually" — playit.gg and ZeroTier work on all '
-                'Minecraft Java versions (including 1.12.2 / 1.16.4).',
+                'share address manually" — playit.gg and Tailscale work on '
+                'all Minecraft Java versions (including 1.12.2 / 1.16.4).',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onErrorContainer,
                   height: 1.3,
@@ -3497,7 +3874,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'Share your Minecraft LAN world with this group. Tailscale is '
+              'Share your Minecraft LAN world with this group. ZeroTier is '
               'the easiest way to host across Wi-Fi and 4G on every Minecraft '
               'Java version; bore tunnel and manual address options are under '
               'Alternative Methods below.',
@@ -3507,7 +3884,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
               ),
             ),
             const SizedBox(height: 10),
-            _buildTailscaleSection(theme),
+            _buildZeroTierSection(theme),
             const SizedBox(height: 12),
             TextField(
               key: const ValueKey('lan-port-field'),
@@ -3516,7 +3893,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
               keyboardType: TextInputType.number,
               maxLength: 5,
               textInputAction: TextInputAction.next,
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) => setState(_clearPortTest),
               decoration: const InputDecoration(
                 labelText: 'Minecraft LAN Port',
                 hintText: '54321',
@@ -3527,7 +3904,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
             ),
             const SizedBox(height: 8),
             Container(
-              key: const ValueKey('lan-tailscale-preview'),
+              key: const ValueKey('lan-zerotier-preview'),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 color: colors.surfaceContainerHighest,
@@ -3543,8 +3920,8 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: SelectableText(
-                      _tailscalePreview,
-                      key: const ValueKey('lan-tailscale-preview-text'),
+                      _zeroTierPreview,
+                      key: const ValueKey('lan-zerotier-preview-text'),
                       style: theme.textTheme.bodyMedium?.copyWith(
                         fontFamily: 'monospace',
                         fontWeight: FontWeight.w700,
@@ -3554,15 +3931,64 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                 ],
               ),
             ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('lan-test-port'),
+                  onPressed: _testingPort
+                      ? null
+                      : () => unawaited(_runPortTest()),
+                  icon: _testingPort
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.network_check, size: 18),
+                  label: Text(_testingPort ? 'Testing...' : 'Test Port'),
+                ),
+                if (_portTestReachable != null)
+                  Container(
+                    key: const ValueKey('lan-port-test-status'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _portTestReachable!
+                          ? colors.tertiaryContainer
+                          : colors.errorContainer,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _portTestReachable!
+                          ? 'Port $_portTestedPort is reachable on 127.0.0.1'
+                          : 'Nothing is listening on port $_portTestedPort',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: _portTestReachable!
+                            ? colors.onTertiaryContainer
+                            : colors.onErrorContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
             const SizedBox(height: 10),
             FilledButton.icon(
-              key: const ValueKey('lan-share-tailscale'),
-              onPressed: _loadingProfile ? null : _submitTailscale,
+              key: const ValueKey('lan-share-zerotier'),
+              onPressed: _loadingProfile ? null : _submitZeroTier,
               icon: const Icon(Icons.share_outlined, size: 18),
               label: const Text('Share LAN Session'),
             ),
             const SizedBox(height: 10),
-            _buildTailscaleGuide(theme),
+            _buildZeroTierGuide(theme),
+            const SizedBox(height: 4),
+            _buildFirewallHelp(theme),
             const SizedBox(height: 10),
             TextField(
               key: const ValueKey('lan-note-field'),
@@ -3832,7 +4258,7 @@ class _LanHostDialogState extends State<_LanHostDialog> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'playit.gg / e4mc / ZeroTier',
+                    'playit.gg / Tailscale / custom IP',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
                     ),

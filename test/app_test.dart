@@ -31,7 +31,8 @@ import 'package:modsync/utils/cloud_errors.dart';
 import 'package:modsync/utils/history.dart';
 import 'package:modsync/utils/ids.dart';
 import 'package:modsync/utils/lan_address.dart';
-import 'package:modsync/utils/tailscale_helper.dart';
+import 'package:modsync/services/lan_defaults_store.dart';
+import 'package:modsync/utils/zerotier_helper.dart';
 import 'package:modsync/widgets/send_mod_form.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
@@ -835,7 +836,9 @@ Future<void> _pumpGroupDetail(
   LanTunnelService? tunnelService,
   BoreRelayStore? boreRelayStore,
   RelayProbe? relayProbe,
-  Future<String?> Function()? detectTailscaleIp,
+  Future<String?> Function()? detectZeroTierIp,
+  Future<bool> Function(int port)? testLanPort,
+  LanDefaultsStore? lanDefaultsStore,
   ExternalUrlOpener? openUrl,
   Future<void> Function(String groupId, {SendModPrefill? prefill})? onSendMod,
   bool settle = true,
@@ -856,8 +859,10 @@ Future<void> _pumpGroupDetail(
         onSendMod: onSendMod ?? (_, {prefill}) async {},
         tunnelService: tunnelService,
         boreRelayStore: boreRelayStore,
-        detectTailscaleIp: detectTailscaleIp ?? () async => null,
+        detectZeroTierIp: detectZeroTierIp ?? () async => null,
+        testLanPort: testLanPort,
         openUrl: openUrl,
+        lanDefaultsStore: lanDefaultsStore,
         relayProbe:
             relayProbe ??
             (relay) async => RelayProbeResult(
@@ -3625,20 +3630,25 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Host LAN Session'), findsOneWidget);
-        // Tailscale is the primary/default section; bore + manual are collapsed.
+        // ZeroTier is the primary/default section; bore + manual are collapsed.
         expect(
-          find.byKey(const ValueKey('lan-tailscale-section')),
+          find.byKey(const ValueKey('lan-zerotier-section')),
           findsOneWidget,
         );
         expect(
-          find.byKey(const ValueKey('lan-tailscale-ip-field')),
+          find.byKey(const ValueKey('lan-zerotier-ip-field')),
           findsOneWidget,
         );
         expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('lan-share-tailscale')),
+          find.byKey(const ValueKey('lan-share-zerotier')),
           findsOneWidget,
         );
+        expect(
+          find.byKey(const ValueKey('lan-zerotier-network-id-field')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-test-port')), findsOneWidget);
         expect(find.byKey(const ValueKey('lan-note-field')), findsOneWidget);
         expect(
           find.text('Alternative Methods (playit.gg / Custom bore relay)'),
@@ -3769,15 +3779,16 @@ void main() {
     );
 
     testWidgets(
-      'Tailscale LAN session shows Tailscale badge and Need Tailscale help',
+      'ZeroTier LAN session shows ZeroTier badge, Network ID copy and Help',
       (tester) async {
         final cloud = FakeCloudService();
         final detail = makeDetail(createdBy: 'u-bob');
         cloud.groups.add(detail.group);
         cloud.groupDetail = detail;
         cloud.lanSession = session(
-          address: '100.101.102.103:25565',
+          address: '10.147.20.5:25565',
           hostId: 'u-bob',
+          note: 'ZT:0123456789abcdef | 1.20.1 Fabric',
         );
         final opened = <({Uri url, LaunchMode mode})>[];
         Future<bool> openUrl(Uri url, LaunchMode mode) async {
@@ -3786,46 +3797,77 @@ void main() {
         }
 
         await _pumpGroupDetail(tester, cloud: cloud, openUrl: openUrl);
-        expect(addressText(tester), '100.101.102.103:25565');
+        expect(addressText(tester), '10.147.20.5:25565');
         expect(
-          find.byKey(const ValueKey('lan-tailscale-badge')),
+          find.byKey(const ValueKey('lan-zerotier-badge')),
           findsOneWidget,
         );
-        expect(find.text('Tailscale'), findsOneWidget);
+        expect(find.text('ZeroTier'), findsOneWidget);
         expect(find.byKey(const ValueKey('lan-copy-ip')), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('lan-need-tailscale')),
+          find.textContaining('Network ID: 0123456789abcdef'),
           findsOneWidget,
         );
+        expect(
+          find.byKey(const ValueKey('lan-copy-network-id')),
+          findsOneWidget,
+        );
+        // The marker is stripped and the human note stays visible.
+        expect(find.text('1.20.1 Fabric'), findsOneWidget);
+        expect(find.textContaining('ZT:'), findsNothing);
+        expect(find.byKey(const ValueKey('lan-need-zerotier')), findsOneWidget);
 
-        await tester.tap(find.byKey(const ValueKey('lan-need-tailscale')));
+        String? copied;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.setData') {
+            copied =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-copy-network-id')));
+        await tester.pumpAndSettle();
+        expect(copied, '0123456789abcdef');
+        expect(
+          find.text('Network ID 0123456789abcdef copied.'),
+          findsOneWidget,
+        );
+        await _finishSnackBar(tester);
+
+        await tester.tap(find.byKey(const ValueKey('lan-need-zerotier')));
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('tailscale-install-dialog')),
+          find.byKey(const ValueKey('zerotier-install-dialog')),
           findsOneWidget,
         );
         expect(find.textContaining('Wi-Fi & 4G'), findsOneWidget);
         // Cancel never launches a URL.
-        await tester.tap(
-          find.byKey(const ValueKey('tailscale-install-cancel')),
-        );
+        await tester.tap(find.byKey(const ValueKey('zerotier-install-cancel')));
         await tester.pumpAndSettle();
         expect(opened, isEmpty);
 
-        await tester.tap(find.byKey(const ValueKey('lan-need-tailscale')));
+        await tester.tap(find.byKey(const ValueKey('lan-need-zerotier')));
         await tester.pumpAndSettle();
         await tester.tap(
-          find.byKey(const ValueKey('tailscale-install-download')),
+          find.byKey(const ValueKey('zerotier-install-download')),
         );
         await tester.pumpAndSettle();
         expect(opened, hasLength(1));
-        expect(opened.single.url.toString(), tailscaleAndroidUrl);
+        expect(opened.single.url.toString(), zeroTierAndroidUrl);
         expect(opened.single.mode, LaunchMode.externalApplication);
       },
     );
 
     testWidgets(
-      'non-Tailscale LAN session hides Tailscale badge but keeps Need Tailscale help',
+      'non-ZeroTier LAN session hides ZeroTier badge, keeps Need ZeroTier help',
       (tester) async {
         final cloud = FakeCloudService();
         final detail = makeDetail(createdBy: 'u-bob');
@@ -3834,11 +3876,8 @@ void main() {
         cloud.lanSession = session(address: 'bore.pub:34812');
 
         await _pumpGroupDetail(tester, cloud: cloud);
-        expect(find.byKey(const ValueKey('lan-tailscale-badge')), findsNothing);
-        expect(
-          find.byKey(const ValueKey('lan-need-tailscale')),
-          findsOneWidget,
-        );
+        expect(find.byKey(const ValueKey('lan-zerotier-badge')), findsNothing);
+        expect(find.byKey(const ValueKey('lan-need-zerotier')), findsOneWidget);
       },
     );
 
@@ -3912,8 +3951,13 @@ void main() {
     });
 
     testWidgets(
-      'Host LAN defaults to Tailscale, shows install prompt and shares Tailscale IP',
+      'Host LAN defaults to ZeroTier, shows install prompt, tests port and shares ZeroTier IP',
       (tester) async {
+        SharedPreferencesAsyncPlatform.instance =
+            InMemorySharedPreferencesAsync.empty();
+        final defaultsStore = LanDefaultsStore(
+          preferences: SharedPreferencesAsync(),
+        );
         final cloud = FakeCloudService();
         final detail = makeDetail();
         cloud.groups.add(detail.group);
@@ -3925,42 +3969,65 @@ void main() {
           return openResult;
         }
 
+        final testedPorts = <int>[];
+        var reachable = true;
+        Future<bool> testPort(int port) async {
+          testedPorts.add(port);
+          return reachable;
+        }
+
         await _pumpGroupDetail(
           tester,
           cloud: cloud,
-          detectTailscaleIp: () async => null,
+          detectZeroTierIp: () async => null,
           openUrl: openUrl,
+          testLanPort: testPort,
+          lanDefaultsStore: defaultsStore,
         );
         await tester.tap(find.byKey(const ValueKey('lan-host-button')));
         await tester.pumpAndSettle();
 
-        // Tailscale section is visible and primary; alternatives collapsed.
+        // ZeroTier section is visible and primary; alternatives collapsed.
         expect(
-          find.byKey(const ValueKey('lan-tailscale-section')),
+          find.byKey(const ValueKey('lan-zerotier-section')),
           findsOneWidget,
         );
         expect(
-          find.byKey(const ValueKey('lan-tailscale-status')),
+          find.byKey(const ValueKey('lan-zerotier-status')),
           findsOneWidget,
         );
-        expect(find.text('Tailscale Not Detected'), findsOneWidget);
+        expect(find.text('ZeroTier Not Detected'), findsOneWidget);
         expect(find.textContaining('free (no credit card)'), findsOneWidget);
+        expect(find.textContaining('Wi-Fi & 4G'), findsOneWidget);
         expect(find.textContaining('1.12.2, 1.16.4'), findsOneWidget);
+        expect(find.textContaining('Layer 2 LAN discovery'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('lan-tailscale-install')),
+          find.byKey(const ValueKey('lan-zerotier-install')),
           findsOneWidget,
         );
-        expect(find.text('Install Tailscale'), findsOneWidget);
+        expect(find.text('Install ZeroTier'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('lan-tailscale-guide')),
+          find.byKey(const ValueKey('lan-zerotier-guide')),
           findsOneWidget,
         );
-        expect(find.textContaining('Open Tailscale & sign in'), findsOneWidget);
+        expect(
+          find.textContaining('Open ZeroTier & join the same Network ID'),
+          findsOneWidget,
+        );
         expect(
           find.text('In Minecraft, click Open to LAN and note the port.'),
           findsOneWidget,
         );
         expect(find.textContaining('Share LAN Session'), findsWidgets);
+        expect(
+          find.byKey(const ValueKey('lan-zerotier-network-id-field')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-test-port')), findsOneWidget);
+        expect(
+          find.text('Connection timed out? / Firewall help'),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey('lan-alternative-methods')),
           findsOneWidget,
@@ -3973,101 +4040,194 @@ void main() {
         expect(
           tester
               .widget<SelectableText>(
-                find.byKey(const ValueKey('lan-tailscale-preview-text')),
+                find.byKey(const ValueKey('lan-zerotier-preview-text')),
               )
               .data,
-          '100.x.y.z:54321',
+          '10.x.x.x:54321',
         );
 
         // Install prompt targets Android (Google Play) with Cancel/Download.
-        await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+        await tester.tap(find.byKey(const ValueKey('lan-zerotier-install')));
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('tailscale-install-dialog')),
+          find.byKey(const ValueKey('zerotier-install-dialog')),
           findsOneWidget,
         );
         expect(find.textContaining('Android (Google Play)'), findsOneWidget);
         expect(find.textContaining('open Google Play'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('tailscale-install-cancel')),
+          find.byKey(const ValueKey('zerotier-install-cancel')),
           findsOneWidget,
         );
         expect(find.text('Cancel'), findsWidgets);
         expect(find.text('Download Now'), findsOneWidget);
-        await tester.tap(
-          find.byKey(const ValueKey('tailscale-install-cancel')),
-        );
+        await tester.tap(find.byKey(const ValueKey('zerotier-install-cancel')));
         await tester.pumpAndSettle();
         expect(opened, isEmpty);
 
         // Failed launch falls back to a friendly snackbar containing the URL.
         openResult = false;
-        await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+        await tester.tap(find.byKey(const ValueKey('lan-zerotier-install')));
         await tester.pumpAndSettle();
         await tester.tap(
-          find.byKey(const ValueKey('tailscale-install-download')),
+          find.byKey(const ValueKey('zerotier-install-download')),
         );
         await tester.pumpAndSettle();
-        expect(opened.single.url.toString(), tailscaleAndroidUrl);
+        expect(opened.single.url.toString(), zeroTierAndroidUrl);
         expect(opened.single.mode, LaunchMode.externalApplication);
-        expect(find.textContaining(tailscaleAndroidUrl), findsOneWidget);
+        expect(find.textContaining(zeroTierAndroidUrl), findsOneWidget);
         await _finishSnackBar(tester);
 
-        // Invalid Tailscale IP is rejected inline.
+        // Invalid IP is rejected inline.
         await tester.enterText(
-          find.byKey(const ValueKey('lan-tailscale-ip-field')),
-          '192.168.1.5',
+          find.byKey(const ValueKey('lan-zerotier-ip-field')),
+          'not-an-ip',
         );
         await tester.enterText(
           find.byKey(const ValueKey('lan-port-field')),
           '25565',
         );
         await tester.pump();
-        expect(
-          tester
-              .widget<SelectableText>(
-                find.byKey(const ValueKey('lan-tailscale-preview-text')),
-              )
-              .data,
-          '192.168.1.5:25565',
-        );
-        await tester.tap(find.byKey(const ValueKey('lan-share-tailscale')));
+        await tester.tap(find.byKey(const ValueKey('lan-share-zerotier')));
         await tester.pumpAndSettle();
         expect(
-          find.text('Enter a valid Tailscale IP (100.x.y.z).'),
+          find.text('Enter a valid IPv4 address (e.g. 10.147.20.5).'),
           findsOneWidget,
         );
         expect(cloud.startLanSessionCalls, 0);
 
-        // Valid Tailscale IP + port shares via the existing LAN session flow.
+        // Private subnet IPs are accepted and the port test reflects local
+        // reachability.
         await tester.enterText(
-          find.byKey(const ValueKey('lan-tailscale-ip-field')),
-          '100.101.102.103',
+          find.byKey(const ValueKey('lan-zerotier-ip-field')),
+          '192.168.1.5',
         );
         await tester.pump();
         expect(
           tester
               .widget<SelectableText>(
-                find.byKey(const ValueKey('lan-tailscale-preview-text')),
+                find.byKey(const ValueKey('lan-zerotier-preview-text')),
               )
               .data,
-          '100.101.102.103:25565',
+          '192.168.1.5:25565',
         );
-        await tester.tap(find.byKey(const ValueKey('lan-share-tailscale')));
+        await tester.tap(find.byKey(const ValueKey('lan-test-port')));
         await tester.pumpAndSettle();
-        final started = cloud.startedLanSessions.single;
-        expect(started.address, '100.101.102.103:25565');
-        expect(started.groupId, 'g1');
-        expect(addressText(tester), '100.101.102.103:25565');
+        expect(testedPorts, <int>[25565]);
         expect(
-          find.byKey(const ValueKey('lan-tailscale-badge')),
+          find.text('Port 25565 is reachable on 127.0.0.1'),
           findsOneWidget,
         );
+        reachable = false;
+        await tester.tap(find.byKey(const ValueKey('lan-test-port')));
+        await tester.pumpAndSettle();
+        expect(testedPorts, <int>[25565, 25565]);
+        expect(find.text('Nothing is listening on port 25565'), findsOneWidget);
+
+        // Invalid Network ID is rejected inline.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-zerotier-network-id-field')),
+          'nothex',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-zerotier')));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Enter a valid 16-character ZeroTier Network ID'),
+          findsOneWidget,
+        );
+        expect(cloud.startLanSessionCalls, 0);
+
+        // Valid ZeroTier IP + Network ID + port shares via the existing LAN
+        // session flow and persists the last-used values locally.
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-zerotier-ip-field')),
+          '10.147.20.5',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('lan-zerotier-network-id-field')),
+          '0123456789abcdef',
+        );
+        await tester.pump();
+        expect(
+          tester
+              .widget<SelectableText>(
+                find.byKey(const ValueKey('lan-zerotier-preview-text')),
+              )
+              .data,
+          '10.147.20.5:25565',
+        );
+        await tester.tap(find.byKey(const ValueKey('lan-share-zerotier')));
+        await tester.pumpAndSettle();
+        final started = cloud.startedLanSessions.single;
+        expect(started.address, '10.147.20.5:25565');
+        expect(started.note, 'ZT:0123456789abcdef');
+        expect(started.groupId, 'g1');
+        expect(addressText(tester), '10.147.20.5:25565');
+        expect(
+          find.byKey(const ValueKey('lan-zerotier-badge')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Network ID: 0123456789abcdef'),
+          findsOneWidget,
+        );
+        final saved = await defaultsStore.load();
+        expect(saved.port, 25565);
+        expect(saved.networkId, '0123456789abcdef');
       },
     );
 
+    testWidgets('Host LAN dialog restores last-used port and Network ID', (
+      tester,
+    ) async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      final defaultsStore = LanDefaultsStore(
+        preferences: SharedPreferencesAsync(),
+      );
+      await defaultsStore.save(port: 45678, networkId: 'abcdef0123456789');
+      final cloud = FakeCloudService();
+      final detail = makeDetail();
+      cloud.groups.add(detail.group);
+      cloud.groupDetail = detail;
+
+      await _pumpGroupDetail(
+        tester,
+        cloud: cloud,
+        detectZeroTierIp: () async => null,
+        lanDefaultsStore: defaultsStore,
+      );
+      await tester.tap(find.byKey(const ValueKey('lan-host-button')));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('lan-port-field')))
+            .controller
+            ?.text,
+        '45678',
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('lan-zerotier-network-id-field')),
+            )
+            .controller
+            ?.text,
+        'abcdef0123456789',
+      );
+      expect(
+        tester
+            .widget<SelectableText>(
+              find.byKey(const ValueKey('lan-zerotier-preview-text')),
+            )
+            .data,
+        '10.x.x.x:45678',
+      );
+    });
+
     testWidgets(
-      'Host LAN detects local Tailscale IP, refreshes it and opens Windows download page',
+      'Host LAN detects local ZeroTier IP, refreshes it and opens Windows download page',
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.windows;
         try {
@@ -4080,9 +4240,9 @@ void main() {
           await _pumpGroupDetail(
             tester,
             cloud: cloud,
-            detectTailscaleIp: () async {
+            detectZeroTierIp: () async {
               detectionCalls++;
-              return detectionCalls == 1 ? '100.88.1.2' : '100.90.0.5';
+              return detectionCalls == 1 ? '10.147.20.5' : '10.147.20.9';
             },
             openUrl: (url, mode) async {
               opened.add((url: url, mode: mode));
@@ -4092,56 +4252,90 @@ void main() {
           await tester.tap(find.byKey(const ValueKey('lan-host-button')));
           await tester.pumpAndSettle();
 
-          expect(find.text('Tailscale Connected'), findsOneWidget);
+          expect(find.text('ZeroTier Connected'), findsOneWidget);
           expect(
-            find.byKey(const ValueKey('lan-tailscale-detected-ip')),
+            find.byKey(const ValueKey('lan-zerotier-detected-ip')),
             findsOneWidget,
           );
-          expect(find.text('100.88.1.2'), findsWidgets);
+          expect(find.text('10.147.20.5'), findsWidgets);
           expect(
             tester
                 .widget<TextField>(
-                  find.byKey(const ValueKey('lan-tailscale-ip-field')),
+                  find.byKey(const ValueKey('lan-zerotier-ip-field')),
                 )
                 .controller
                 ?.text,
-            '100.88.1.2',
+            '10.147.20.5',
           );
-          expect(
-            find.byKey(const ValueKey('lan-tailscale-hint')),
-            findsNothing,
-          );
-          expect(find.text('Install Tailscale'), findsOneWidget);
+          expect(find.byKey(const ValueKey('lan-zerotier-hint')), findsNothing);
+          expect(find.text('Install ZeroTier'), findsOneWidget);
 
           // Refresh button re-runs detection and updates the field.
-          await tester.tap(find.byKey(const ValueKey('lan-tailscale-refresh')));
+          await tester.tap(find.byKey(const ValueKey('lan-zerotier-refresh')));
           await tester.pumpAndSettle();
           expect(detectionCalls, 2);
-          expect(find.text('100.90.0.5'), findsWidgets);
+          expect(find.text('10.147.20.9'), findsWidgets);
           expect(
             tester
                 .widget<TextField>(
-                  find.byKey(const ValueKey('lan-tailscale-ip-field')),
+                  find.byKey(const ValueKey('lan-zerotier-ip-field')),
                 )
                 .controller
                 ?.text,
-            '100.90.0.5',
+            '10.147.20.9',
           );
 
           // Windows target: official download page.
-          await tester.tap(find.byKey(const ValueKey('lan-tailscale-install')));
+          await tester.tap(find.byKey(const ValueKey('lan-zerotier-install')));
           await tester.pumpAndSettle();
-          expect(find.text('Install Tailscale (Windows (PC))'), findsOneWidget);
+          expect(find.text('Install ZeroTier (Windows (PC))'), findsOneWidget);
           expect(
-            find.textContaining('official Tailscale download page'),
+            find.textContaining('official ZeroTier download page'),
             findsOneWidget,
           );
           await tester.tap(
-            find.byKey(const ValueKey('tailscale-install-download')),
+            find.byKey(const ValueKey('zerotier-install-download')),
           );
           await tester.pumpAndSettle();
-          expect(opened.single.url.toString(), tailscaleWindowsUrl);
+          expect(opened.single.url.toString(), zeroTierWindowsUrl);
           expect(opened.single.mode, LaunchMode.externalApplication);
+
+          // Windows firewall help shows the PowerShell fix and copies it.
+          await tester.tap(find.text('Connection timed out? / Firewall help'));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('javaw.exe'), findsOneWidget);
+          expect(find.textContaining('firewall.cpl'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('lan-firewall-command')),
+            findsOneWidget,
+          );
+          String? copied;
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+          messenger.setMockMethodCallHandler(SystemChannels.platform, (
+            call,
+          ) async {
+            if (call.method == 'Clipboard.setData') {
+              copied =
+                  (call.arguments as Map<Object?, Object?>)['text'] as String?;
+            }
+            return null;
+          });
+          addTearDown(
+            () => messenger.setMockMethodCallHandler(
+              SystemChannels.platform,
+              null,
+            ),
+          );
+          await tester.tap(find.byKey(const ValueKey('lan-copy-firewall-fix')));
+          await tester.pumpAndSettle();
+          expect(copied, zeroTierFirewallFixCommand);
+          expect(
+            copied,
+            'Get-NetConnectionProfile | Where-Object '
+            '{\$_.InterfaceAlias -like "*ZeroTier*"} | '
+            'Set-NetConnectionProfile -NetworkCategory Private',
+          );
         } finally {
           debugDefaultTargetPlatformOverride = null;
         }
@@ -4151,6 +4345,9 @@ void main() {
     testWidgets(
       'Host LAN dialog shows LAN Port + Start Tunnel on Android and Windows',
       (tester) async {
+        // Isolate persisted LAN defaults from earlier dialog tests.
+        SharedPreferencesAsyncPlatform.instance =
+            InMemorySharedPreferencesAsync.empty();
         // Android (default test platform): dialog fields + battery note.
         final cloud = FakeCloudService();
         final detail = makeDetail();
@@ -4161,7 +4358,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('lan-port-field')), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('lan-tailscale-section')),
+          find.byKey(const ValueKey('lan-zerotier-section')),
           findsOneWidget,
         );
         await tester.tap(
@@ -4329,7 +4526,7 @@ void main() {
           find.byKey(const ValueKey('lan-relay-offline-hint')),
           findsOneWidget,
         );
-        expect(find.textContaining('playit.gg and ZeroTier'), findsOneWidget);
+        expect(find.textContaining('playit.gg and Tailscale'), findsOneWidget);
         expect(find.textContaining('1.12.2 / 1.16.4'), findsOneWidget);
 
         // Reset to default clears the override and falls back to remote list.
@@ -4826,6 +5023,76 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Extras (2)'), findsOneWidget);
         expect(find.text('Client-side ignored (0)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Optional client-side mods get badges and Ignore Optional saves them',
+      (tester) async {
+        final cloud = FakeCloudService();
+        final detail = makeDetail(createdBy: 'u-bob');
+        cloud.groups.add(detail.group);
+        cloud.groupDetail = detail;
+        final dir = _tempDir('lan_optional_mods');
+        final sep = Platform.pathSeparator;
+        File('${dir.path}${sep}alpha.jar').writeAsBytesSync(<int>[1]);
+        File('${dir.path}${sep}sodium.jar').writeAsBytesSync(<int>[2]);
+        final store = await _storeWith(<ModProfile>[
+          _profile(id: 'p1', name: 'Main Forge', folder: dir.path),
+        ]);
+        final ignored = await _ignoredStoreWith(const <String>[]);
+        cloud.lanSession = session(
+          note: null,
+          mcVersion: '1.20.1',
+          loader: 'Forge',
+          requiredMods: const <String>['alpha.jar', 'jei.jar', 'create.jar'],
+        );
+
+        await _pumpGroupDetail(
+          tester,
+          cloud: cloud,
+          profiles: store,
+          ignoredMods: ignored,
+          settle: false,
+        );
+        await _settleIo(tester);
+
+        // Optional required mod is labeled and surfaced as Ignore Optional.
+        expect(
+          find.byKey(const ValueKey('lan-optional-badge-jei.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-optional-badge-create.jar')),
+          findsNothing,
+        );
+        expect(find.text('Optional / Client'), findsWidgets);
+        // Optional extra is labeled too.
+        expect(
+          find.byKey(const ValueKey('lan-optional-badge-extra-sodium.jar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('lan-ignore-optional')),
+          findsOneWidget,
+        );
+        expect(find.text('Missing 2 / Disabled 0'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('lan-ignore-optional')));
+        await tester.pump();
+        await _settleIo(tester);
+
+        expect(ignored.isIgnored('jei.jar'), isTrue);
+        expect(ignored.isIgnored('create.jar'), isFalse);
+        expect(find.text('Missing 1 / Disabled 0'), findsOneWidget);
+        expect(
+          find.textContaining(
+            '1 optional mod is hidden as Client-side ignored',
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('lan-ignore-optional')), findsNothing);
+        expect(find.text('Client-side ignored (1)'), findsOneWidget);
       },
     );
 

@@ -214,7 +214,7 @@ class BoreClient {
           BoreException(
             'Timed out after $timeoutLabel waiting for $host:$controlPort to '
             'assign a public port. Check your internet connection or firewall, '
-            'or share a manual address (playit.gg / e4mc / ZeroTier) instead.',
+            'or share a manual address (playit.gg / Tailscale) instead.',
           ),
         );
       }
@@ -410,8 +410,8 @@ class BoreClient {
   void _handleChallenge() {
     const message =
         'This bore server requires authentication (challenge), which ModSync '
-        'does not support. Share a manual address from playit.gg, e4mc or '
-        'ZeroTier instead.';
+        'does not support. Share a manual address from playit.gg or '
+        'Tailscale instead.';
     if (_running) {
       _handleUnexpectedDisconnect(message);
       return;
@@ -599,8 +599,8 @@ class BoreClient {
   String _unreachableMessage(String detail) {
     final suffix = detail.trim().isEmpty ? '' : ' ($detail)';
     return 'Could not reach $host:$controlPort$suffix. Check your internet '
-        'connection or firewall, or share a manual address (playit.gg / e4mc '
-        '/ ZeroTier) instead.';
+        'connection or firewall, or share a manual address (playit.gg / '
+        'Tailscale) instead.';
   }
 
   static String _describeError(Object error) {

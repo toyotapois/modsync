@@ -110,6 +110,21 @@ class IgnoredModsStore extends ChangeNotifier {
     return true;
   }
 
+  /// Adds every non-empty name in [filenames] (normalized, case-insensitive)
+  /// with a single storage write. Returns how many new names were added.
+  Future<int> addAll(Iterable<String> filenames) async {
+    if (!_loaded) await load();
+    final next = <String>{..._ignored};
+    var added = 0;
+    for (final filename in filenames) {
+      final key = _normalize(filename);
+      if (key != null && next.add(key)) added++;
+    }
+    if (added == 0) return 0;
+    await _replace(next);
+    return added;
+  }
+
   /// Removes [filename] (normalized, case-insensitive). Returns `false` when
   /// it was not ignored.
   Future<bool> remove(String filename) async {

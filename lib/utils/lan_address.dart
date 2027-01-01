@@ -3,6 +3,7 @@
 library;
 
 import '../services/folder_service.dart';
+import 'optional_mods_helper.dart';
 
 /// Maximum length of the optional LAN session note.
 const int lanNoteMaxLength = 80;
@@ -210,6 +211,7 @@ class RequiredModsComparison {
     required this.missing,
     this.extras = const <String>[],
     this.ignoredExtras = const <String>[],
+    this.ignoredRequired = const <String>[],
   });
 
   /// Required mods present as enabled `.jar` files locally.
@@ -227,6 +229,10 @@ class RequiredModsComparison {
   /// Enabled local mods that are not required but are marked Client-side
   /// ignored on this device.
   final List<String> ignoredExtras;
+
+  /// Optional / client-side required mods that are missing or disabled but
+  /// ignored on this device, so they no longer block joining.
+  final List<String> ignoredRequired;
 
   /// True when every required mod is present and enabled.
   bool get isReady => missing.isEmpty && disabled.isEmpty;
@@ -281,10 +287,13 @@ RequiredModsComparison compareRequiredMods(
   final matched = <String>[];
   final disabledList = <String>[];
   final missing = <String>[];
+  final ignoredRequired = <String>[];
   for (final name in required) {
     final key = name.toLowerCase();
     if (enabled.contains(key)) {
       matched.add(name);
+    } else if (ignoredKeys.contains(key) && isKnownOptionalMod(name)) {
+      ignoredRequired.add(name);
     } else if (disabled.contains(key)) {
       disabledList.add(name);
     } else {
@@ -297,5 +306,6 @@ RequiredModsComparison compareRequiredMods(
     missing: List<String>.unmodifiable(missing),
     extras: List<String>.unmodifiable(extras),
     ignoredExtras: List<String>.unmodifiable(ignoredExtras),
+    ignoredRequired: List<String>.unmodifiable(ignoredRequired),
   );
 }

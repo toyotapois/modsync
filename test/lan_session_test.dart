@@ -826,8 +826,7 @@ void main() {
               allOf(
                 contains('Could not reach 127.0.0.1:$closedPort'),
                 contains('playit.gg'),
-                contains('e4mc'),
-                contains('ZeroTier'),
+                contains('Tailscale'),
               ),
             ),
           ),
@@ -913,7 +912,7 @@ void main() {
                 contains('relay-b.example:2222'),
                 contains('Or share address manually'),
                 contains('playit.gg'),
-                contains('ZeroTier'),
+                contains('Tailscale'),
                 contains('1.12.2'),
                 contains('1.16.4'),
               ),
